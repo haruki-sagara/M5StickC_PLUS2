@@ -63,6 +63,7 @@ bool anyHeld() {
 uint32_t lastActivityMs() { return s_lastActivity; }
 void noteUse() { s_lastUse = millis(); }
 uint32_t lastUseMs() { return s_lastUse; }
+void noteActivity() { s_lastActivity = millis(); }
 
 const char* name(Key k) {
   switch (k) {

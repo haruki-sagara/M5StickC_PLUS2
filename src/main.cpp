@@ -5,6 +5,7 @@
 #include "config.h"
 #include "hw/blehid.h"
 #include "hw/joystick.h"
+#include "motion.h"
 #include "mouse.h"
 #include "sys/console.h"
 #include "sys/diag.h"
@@ -57,6 +58,7 @@ void setup() {
   M5.Speaker.setVolume(96);
 
   input::begin();
+  motion::begin();
   power::begin();
   joystick::detect();
   console::begin();
@@ -89,6 +91,7 @@ void loop() {
   power::tick(now);    stage("power");
   diag::tick(now);
   blehid::tick(now);   stage("ble");
+  motion::tick(now);   stage("motion");
   mouse::tick(now);    stage("mouse");
   app::tick(now);      stage("app");
 

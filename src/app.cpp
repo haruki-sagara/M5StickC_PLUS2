@@ -4,6 +4,7 @@
 #include "hw/blehid.h"
 #include "hw/extbus.h"
 #include "hw/joystick.h"
+#include "motion.h"
 #include "mouse.h"
 #include "sys/diag.h"
 #include "sys/power.h"
@@ -202,6 +203,182 @@ class MouseScreen : public Screen {
   uint32_t chords_ = 0;
 };
 
+// 3D attitude: a model of the body turned exactly as the body is turned,
+// relative to "front" (taken on entry and with A), with rotation-gizmo rings
+// for its three axes. The same pose streams to the PC viewer
+// (tools/gizmo3d.html) while "orient on" is active.
+const uint32_t kAxisCol[3] = {0xFF5A5A, 0x3DDC97, 0x4DA3FF};  // X red, Y green, Z blue
+
+class OrientScreen : public Screen {
+ public:
+  const char* name() const override { return "orient"; }
+  uint32_t refreshMs() const override { return 40; }
+  void enter() override { motion::need(motion::NEED_SCREEN, true); }
+  void leave() override { motion::need(motion::NEED_SCREEN, false); }
+  bool changed() override {
+    // Watching while turning the body counts as use: do not dim mid-view.
+    if (motion::gyroMag() > 8.0f) input::noteActivity();
+    return false;
+  }
+  void onKey(Key k) override {
+    switch (k) {
+      case Key::A: motion::zero(); app::toast("正面を合わせました"); break;
+      case Key::B: rings_ = !rings_; break;
+      case Key::C: app::pop(); break;
+      default: break;
+    }
+  }
+  void draw() override {
+    clear();
+    statusBar("3D 姿勢");
+    auto& g = c();
+    if (!motion::available()) {
+      fontBody();
+      g.setTextDatum(textdatum_t::middle_center);
+      g.setTextColor(color::BAD);
+      g.drawString("IMUが見つかりません", W / 2, BODY_Y + BODY_H / 2);
+      hints("C", "戻る");
+      return;
+    }
+    setPose(motion::pose());
+
+    // Gizmo rings behind the body first, then the body, then the front halves.
+    if (rings_) drawRings(false);
+    drawBody();
+    if (rings_) drawRings(true);
+
+    // readout
+    float rx, ry, rz;
+    motion::euler(rx, ry, rz);
+    char v[16];
+    const int x = 150, w = 84;
+    int y = BODY_Y + 10;
+    const float rot[3] = {rx, ry, rz};
+    const char* keys[3] = {"X", "Y", "Z"};
+    const uint32_t cols[3] = {kAxisCol[0], kAxisCol[1], kAxisCol[2]};
+    for (int i = 0; i < 3; ++i, y += 16) {
+      snprintf(v, sizeof(v), "%+d°", (int)lroundf(rot[i]));
+      kv(x, y, w, keys[i], v, cols[i]);
+    }
+    kv(x, y, w, "補正", motion::biasLearned() ? "済" : "静止待ち",
+       motion::biasLearned() ? color::OK : color::WARN);
+    y += 16;
+    kv(x, y, w, "PC", motion::streaming() ? "送信中" : "-",
+       motion::streaming() ? color::OK : color::SUB);
+    hints("A", "正面", "B", rings_ ? "軸を隠す" : "軸を表示", "C", "戻る");
+  }
+
+ private:
+  struct V3 { float x, y, z; };
+  // Body size in mm (48 x 24 x 13.5); IMU axes: X short, Y long, Z thickness.
+  static constexpr float HX = 12.0f, HY = 24.0f, HZ = 6.75f;
+  static constexpr float RING = 30.0f;   // gizmo ring radius (mm)
+  static constexpr float K = 1.35f;      // px per mm
+  static constexpr float CAM = 200.0f;   // camera distance (mm), mild perspective
+  static constexpr int CX = 76, CY = BODY_Y + BODY_H / 2;
+  float m_[9];
+  bool rings_ = true;
+
+  void setPose(const motion::Quat& q) {
+    m_[0] = 1 - 2 * (q.y * q.y + q.z * q.z); m_[1] = 2 * (q.x * q.y - q.w * q.z); m_[2] = 2 * (q.x * q.z + q.w * q.y);
+    m_[3] = 2 * (q.x * q.y + q.w * q.z); m_[4] = 1 - 2 * (q.x * q.x + q.z * q.z); m_[5] = 2 * (q.y * q.z - q.w * q.x);
+    m_[6] = 2 * (q.x * q.z - q.w * q.y); m_[7] = 2 * (q.y * q.z + q.w * q.x); m_[8] = 1 - 2 * (q.x * q.x + q.y * q.y);
+  }
+  V3 rot(const V3& p) const {
+    return {m_[0] * p.x + m_[1] * p.y + m_[2] * p.z, m_[3] * p.x + m_[4] * p.y + m_[5] * p.z,
+            m_[6] * p.x + m_[7] * p.y + m_[8] * p.z};
+  }
+  // Front frame -> screen. Upright UI: screen right = -Y, up = +X, toward the
+  // viewer = +Z. Flipped UI = turned 180 degrees in the screen plane.
+  static V3 toScreen(const V3& d) {
+    V3 s{-d.y, -d.x, d.z};  // right, down, out
+    if (settings::get().flip) { s.x = -s.x; s.y = -s.y; }
+    return s;
+  }
+  void project(const V3& local, int& sx, int& sy, float* depth = nullptr) const {
+    V3 s = toScreen(rot(local));
+    float f = CAM / (CAM - s.z);
+    sx = CX + (int)lroundf(K * f * s.x);
+    sy = CY + (int)lroundf(K * f * s.y);
+    if (depth) *depth = s.z;
+  }
+  static uint32_t shade(uint32_t col, float k) {
+    if (k < 0) k = 0;
+    if (k > 1) k = 1;
+    uint32_t r = (uint32_t)(((col >> 16) & 0xFF) * k), gg = (uint32_t)(((col >> 8) & 0xFF) * k),
+             b = (uint32_t)((col & 0xFF) * k);
+    return (r << 16) | (gg << 8) | b;
+  }
+  void quad(const V3* p, uint32_t col) const {
+    int x[4], y[4];
+    for (int i = 0; i < 4; ++i) project(p[i], x[i], y[i]);
+    auto& g = c();
+    g.fillTriangle(x[0], y[0], x[1], y[1], x[2], y[2], col);
+    g.fillTriangle(x[0], y[0], x[2], y[2], x[3], y[3], col);
+  }
+  void drawBody() const {
+    struct Face { V3 n; int8_t c[4][3]; };
+    static const Face faces[6] = {
+        {{1, 0, 0}, {{1, -1, -1}, {1, 1, -1}, {1, 1, 1}, {1, -1, 1}}},
+        {{-1, 0, 0}, {{-1, -1, -1}, {-1, -1, 1}, {-1, 1, 1}, {-1, 1, -1}}},
+        {{0, 1, 0}, {{-1, 1, -1}, {-1, 1, 1}, {1, 1, 1}, {1, 1, -1}}},
+        {{0, -1, 0}, {{-1, -1, -1}, {1, -1, -1}, {1, -1, 1}, {-1, -1, 1}}},
+        {{0, 0, 1}, {{-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}}},
+        {{0, 0, -1}, {{-1, -1, -1}, {-1, 1, -1}, {1, 1, -1}, {1, -1, -1}}},
+    };
+    const V3 light{-0.40f, -0.50f, 0.77f};  // screen space: from upper left, front
+    for (const Face& f : faces) {
+      V3 n = toScreen(rot(f.n));
+      V3 ctr = toScreen(rot({f.n.x * HX, f.n.y * HY, f.n.z * HZ}));
+      // Visible when the face points toward the camera at (0, 0, CAM).
+      if (n.x * -ctr.x + n.y * -ctr.y + n.z * (CAM - ctr.z) <= 0) continue;
+      float lit = 0.35f + 0.65f * fmaxf(0, n.x * light.x + n.y * light.y + n.z * light.z);
+      V3 p[4];
+      for (int i = 0; i < 4; ++i) p[i] = {f.c[i][0] * HX, f.c[i][1] * HY, f.c[i][2] * HZ};
+      quad(p, shade(color::ACCENT, lit));
+      if (f.n.z > 0) {
+        // Front face: the display (status-bar stripe on its top edge, +X) and
+        // button A at the +Y end.
+        const float z = HZ;
+        V3 scr[4] = {{-7, -21, z}, {7, -21, z}, {7, 5, z}, {-7, 5, z}};
+        quad(scr, shade(0x18202A, lit + 0.2f));
+        V3 bar[4] = {{5, -21, z}, {7, -21, z}, {7, 5, z}, {5, 5, z}};
+        quad(bar, shade(color::ACCENT, lit));
+        V3 btn[4] = {{-5, 11, z}, {5, 11, z}, {5, 19, z}, {-5, 19, z}};
+        quad(btn, shade(0xC9CED6, lit));
+      }
+    }
+  }
+  void drawRings(bool front) const {
+    auto& g = c();
+    constexpr int SEG = 40;
+    for (int a = 0; a < 3; ++a) {
+      uint32_t col = front ? kAxisCol[a] : shade(kAxisCol[a], 0.35f);
+      int px = 0, py = 0;
+      float pz = 0;
+      for (int i = 0; i <= SEG; ++i) {
+        float t = i * (2 * PI / SEG), u = RING * cosf(t), w = RING * sinf(t);
+        V3 p = a == 0 ? V3{0, u, w} : a == 1 ? V3{u, 0, w} : V3{u, w, 0};
+        int sx, sy;
+        float z;
+        project(p, sx, sy, &z);
+        if (i > 0 && ((z + pz) >= 0) == front) g.drawLine(px, py, sx, sy, col);
+        px = sx; py = sy; pz = z;
+      }
+      if (front) {
+        // axis label at the tip of the axis the ring turns around
+        V3 tip = a == 0 ? V3{RING + 6, 0, 0} : a == 1 ? V3{0, RING + 6, 0} : V3{0, 0, RING + 6};
+        int sx, sy;
+        project(tip, sx, sy);
+        fontSmall();
+        g.setTextDatum(textdatum_t::middle_center);
+        g.setTextColor(kAxisCol[a]);
+        g.drawString(a == 0 ? "X" : a == 1 ? "Y" : "Z", sx, sy);
+      }
+    }
+  }
+};
+
 struct MenuItem {
   const char* label;
   Icon icon;
@@ -266,11 +443,10 @@ class SensorScreen : public Screen {
     statusBar("センサー");
     auto& g = c();
     float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
-    bool ok = M5.Imu.isEnabled();
+    bool ok = motion::available();
     if (ok) {
-      M5.Imu.update();
-      M5.Imu.getAccel(&ax, &ay, &az);
-      M5.Imu.getGyro(&gx, &gy, &gz);
+      motion::accel(ax, ay, az);
+      motion::gyro(gx, gy, gz);  // bias-corrected
     }
     // bubble level
     const int cx = 52, cy = BODY_Y + BODY_H / 2, r = 40;
@@ -626,6 +802,7 @@ class PowerScreen : public Screen {
 HomeScreen g_home;
 MouseScreen g_mouse;
 SensorScreen g_sensor;
+OrientScreen g_orient;
 BatteryScreen g_battery;
 HatScreen g_hat;
 SystemScreen g_system;
@@ -634,6 +811,7 @@ PowerScreen g_power;
 
 const MenuItem kMenu[] = {
     {"マウス", Icon::Mouse, &g_mouse},
+    {"3D 姿勢", Icon::Cube, &g_orient},
     {"センサー", Icon::Sensor, &g_sensor},
     {"バッテリー", Icon::Battery, &g_battery},
     {"HAT / I2C", Icon::Hat, &g_hat},

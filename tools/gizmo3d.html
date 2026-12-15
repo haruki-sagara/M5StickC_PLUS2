@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StickBase 3D ギズモ</title>
+<!--
+  StickBase の姿勢を USB シリアル (Web Serial) で受け取り、3D モデルと回転ギズモを
+  本体の向きに合わせて動かすページ。Chrome / Edge で開く (file:// のままで可)。
+  本体側: 接続すると "orient on" を送り、"Q w x y z" 行 (front 基準の姿勢) を受け取る。
+  three.js は CDN から読み込む (要インターネット)。
+-->
+<style>
+  :root {
+    --bg: #0e1116; --panel: #1a1f27; --line: #2a313c; --text: #e8ecf1; --sub: #8a94a3;
+    --accent: #ff8a1f; --ok: #3ddc97; --warn: #ffc14d; --bad: #ff5a5a;
+    --x: #ff5a5a; --y: #3ddc97; --z: #4da3ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.5 "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif; }
+  body { display: grid; grid-template-rows: 52px 1fr; grid-template-columns: 1fr 280px; }
+  header { grid-column: 1 / 3; display: flex; align-items: center; gap: 12px; padding: 0 16px;
+    border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; display: flex; align-items: center; gap: 8px; }
+  header .grow { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--sub); font-size: 12px; }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--sub); }
+  .pill.on { color: var(--ok); border-color: #2c5a47; } .pill.on .dot { background: var(--ok); }
+  .pill.wait { color: var(--warn); border-color: #5a4a2c; } .pill.wait .dot { background: var(--warn); }
+  button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 34px;
+    padding: 0 14px; border-radius: 8px; border: 1px solid var(--line); background: #222833;
+    color: var(--text); font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #3a4352; background: #272e3a; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #ff9a3c; }
+  button svg { width: 16px; height: 16px; flex: none; }
+  #view { position: relative; min-height: 0; }
+  #view canvas { display: block; width: 100%; height: 100%; }
+  #empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 10px; color: var(--sub); pointer-events: none; text-align: center; }
+  #empty svg { width: 40px; height: 40px; opacity: .7; }
+  aside { border-left: 1px solid var(--line); background: var(--panel); padding: 16px; overflow: auto;
+    display: flex; flex-direction: column; gap: 18px; }
+  aside h2 { font-size: 12px; font-weight: 600; color: var(--sub); margin: 0 0 8px; letter-spacing: .04em; }
+  .rows { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: center; }
+  .rows .k { color: var(--sub); }
+  .rows .v { text-align: right; font-variant-numeric: tabular-nums; }
+  .axis { display: inline-flex; align-items: center; gap: 6px; }
+  .axis i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .stack { display: flex; flex-direction: column; gap: 8px; }
+  .stack button { width: 100%; justify-content: flex-start; }
+  .note { color: var(--sub); font-size: 12px; margin: 0; }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; height: 30px; background: transparent; color: var(--sub); }
+  .seg button.sel { background: #2a313c; color: var(--text); }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 12px); opacity: 0;
+    background: #222833; border: 1px solid var(--line); color: var(--text); padding: 10px 16px;
+    border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.4); transition: .2s; pointer-events: none;
+    display: flex; align-items: center; gap: 8px; }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #toast.bad { border-color: #6a2c2c; }
+  #toast svg { width: 16px; height: 16px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header>
+  <h1>
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#ff8a1f" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>
+    StickBase 3D ギズモ
+  </h1>
+  <span id="status" class="pill"><span class="dot"></span><span id="statusText">未接続</span></span>
+  <span class="grow"></span>
+  <button id="connect" class="primary">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 7V3M15 7V3M6 7h12v5a6 6 0 0 1-12 0zM12 18v3"/></svg>
+    <span>USBで接続</span>
+  </button>
+</header>
+
+<div id="view">
+  <div id="empty">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 18h4"/></svg>
+    <div>本体を USB でつないで「USBで接続」を押してください</div>
+    <div style="font-size:12px">接続中は本体を傾けるとモデルとギズモが同じ向きに回ります</div>
+  </div>
+</div>
+
+<aside>
+  <section>
+    <h2>姿勢（正面からの回転）</h2>
+    <div class="rows">
+      <span class="k axis"><i style="background:var(--x)"></i>X</span><span class="v" id="ax">-</span>
+      <span class="k axis"><i style="background:var(--y)"></i>Y</span><span class="v" id="ay">-</span>
+      <span class="k axis"><i style="background:var(--z)"></i>Z</span><span class="v" id="az">-</span>
+      <span class="k">受信</span><span class="v" id="rate">-</span>
+    </div>
+  </section>
+  <section class="stack">
+    <h2>操作</h2>
+    <button id="zero" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+      今の向きを正面にする
+    </button>
+    <button id="resetOffset">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+      ギズモ補正を戻す
+    </button>
+    <button id="resetView">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+      視点を戻す
+    </button>
+    <p class="note">ギズモのリングをドラッグすると、本体との向きのずれを補正できます（ドラッグ中は同期を止めます）。本体の A ボタンでも正面を合わせられます（3D 姿勢画面）。</p>
+  </section>
+  <section>
+    <h2>ギズモの軸</h2>
+    <div class="seg">
+      <button id="spaceLocal" class="sel">本体の軸</button>
+      <button id="spaceWorld">画面の軸</button>
+    </div>
+  </section>
+</aside>
+
+<div id="toast"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- toast (custom, no alert) ----------
+let toastTimer = 0;
+function toast(msg, bad = false) {
+  const t = $('toast');
+  const icon = bad
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="#ff5a5a" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 17h.01"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="#3ddc97" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>';
+  t.innerHTML = icon + '<span></span>';
+  t.querySelector('span').textContent = msg;
+  t.className = 'show' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = bad ? 'bad' : ''), 2200);
+}
+
+// ---------- scene ----------
+const view = $('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+view.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0e1116);
+const camera = new THREE.PerspectiveCamera(40, 1, 1, 2000);
+const HOME_CAM = new THREE.Vector3(0, 30, 150);
+camera.position.copy(HOME_CAM);
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x223044, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(-60, 90, 120);
+scene.add(sun);
+const grid = new THREE.GridHelper(240, 24, 0x2a313c, 0x1a1f27);
+grid.position.y = -45;
+scene.add(grid);
+
+// Model of the body in three.js axes (mm): long side along x, short side
+// along y, thickness along z, display on +z.
+// Device (IMU) axes map as X -> +y, Y -> -x, Z -> +z (a 90 degree turn about z).
+const model = new THREE.Group();
+const bodyMat = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.55, metalness: 0.05 });
+const body = new THREE.Mesh(new THREE.BoxGeometry(48, 24, 13.5), bodyMat);
+model.add(body);
+function plate(w, h, color, x, y, z = 6.76) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color, roughness: 0.4 }));
+  m.position.set(x, y, z);
+  model.add(m);
+  return m;
+}
+plate(26, 14, 0x18202a, 8, 0);          // display (device Y -21..5, X -7..7)
+plate(26, 2, 0xff8a1f, 8, 6, 6.77);      // status-bar stripe on the display's top edge (device +X)
+plate(8, 10, 0xc9ced6, -15, 0);         // button A (device +Y end)
+model.add(new THREE.AxesHelper(34));
+scene.add(model);
+
+const gizmo = new TransformControls(camera, renderer.domElement);
+gizmo.setMode('rotate');
+gizmo.setSpace('local');
+gizmo.setSize(1.6);
+gizmo.attach(model);
+scene.add(gizmo.getHelper());
+
+// ---------- pose sync ----------
+const M = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+const Minv = M.clone().invert();
+const target = new THREE.Quaternion();     // device pose in three axes
+const offset = new THREE.Quaternion();     // gizmo correction
+let dragging = false;
+let port = null, reader = null, writer = null, lastQ = 0, keepAlive = 0;
+let haveData = false;
+
+gizmo.addEventListener('dragging-changed', (e) => {
+  dragging = e.value;
+  orbit.enabled = !e.value;
+  if (!e.value) {
+    // keep what the user set: model = offset * device
+    offset.copy(model.quaternion).multiply(target.clone().invert());
+    toast('ギズモで向きを補正しました');
+  }
+});
+
+const deg = (r) => (r * 180) / Math.PI;
+function showEuler(w, x, y, z) {
+  const rx = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
+  const s = Math.max(-1, Math.min(1, 2 * (w * y - z * x)));
+  const ry = Math.asin(s);
+  const rz = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+  const f = (v) => (v >= 0 ? '+' : '') + Math.round(deg(v)) + '°';
+  $('ax').textContent = f(rx); $('ay').textContent = f(ry); $('az').textContent = f(rz);
+}
+
+let count = 0, lastRateT = performance.now();
+function feed(w, x, y, z) {
+  if (![w, x, y, z].every(Number.isFinite)) return;
+  const qd = new THREE.Quaternion(x, y, z, w).normalize();
+  target.copy(M).multiply(qd).multiply(Minv);
+  showEuler(w, x, y, z);
+  count++;
+  lastQ = performance.now();
+  if (!haveData) { haveData = true; $('empty').style.display = 'none'; model.quaternion.copy(offset).multiply(target); }
+}
+window.stickGizmo = { feed }; // test hook
+// ?q=w,x,y,z shows a fixed pose without a device (layout check / demo)
+const qParam = new URLSearchParams(location.search).get('q');
+if (qParam) { const p = qParam.split(',').map(Number); if (p.length === 4) feed(...p); }
+
+// ---------- Web Serial ----------
+function setStatus(cls, text) { $('status').className = 'pill ' + cls; $('statusText').textContent = text; }
+async function send(line) {
+  if (!writer) return;
+  try { await writer.write(new TextEncoder().encode(line + '\n')); } catch (_) {}
+}
+async function connect() {
+  if (!('serial' in navigator)) { toast('このブラウザは USB シリアルに対応していません（Chrome / Edge で開いてください）', true); return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+  } catch (e) {
+    port = null;
+    if (e.name !== 'NotFoundError') toast('ポートを開けませんでした: ' + e.message, true);
+    return;
+  }
+  writer = port.writable.getWriter();
+  setStatus('wait', '受信待ち');
+  $('connect').querySelector('span').textContent = '切断';
+  $('zero').disabled = false;
+  await send('orient on');
+  // The board may reboot when the port opens: ask again until lines arrive.
+  keepAlive = setInterval(() => { if (performance.now() - lastQ > 1500) { setStatus('wait', '受信待ち'); send('orient on'); } }, 1500);
+  readLoop();
+}
+async function readLoop() {
+  const dec = new TextDecoder();
+  let buf = '';
+  try {
+    while (port && port.readable) {
+      reader = port.readable.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, i).trim();
+            buf = buf.slice(i + 1);
+            if (line.startsWith('Q ')) {
+              const p = line.slice(2).split(/\s+/).map(Number);
+              if (p.length === 4) { feed(p[0], p[1], p[2], p[3]); setStatus('on', '同期中'); }
+            }
+          }
+          if (buf.length > 4096) buf = '';
+        }
+      } finally { reader.releaseLock(); reader = null; }
+    }
+  } catch (e) {
+    if (port) toast('受信が止まりました: ' + e.message, true);
+  }
+  if (port) disconnect(true);
+}
+async function disconnect(lost = false) {
+  clearInterval(keepAlive);
+  const p = port;
+  if (!lost) await send('orient off');
+  port = null;
+  try { if (reader) await reader.cancel(); } catch (_) {}
+  try { if (writer) writer.releaseLock(); } catch (_) {}
+  writer = null;
+  try { if (p) await p.close(); } catch (_) {}
+  setStatus('', '未接続');
+  $('connect').querySelector('span').textContent = 'USBで接続';
+  $('zero').disabled = true;
+  $('rate').textContent = '-';
+  if (lost) toast('本体との接続が切れました', true);
+}
+$('connect').onclick = () => (port ? disconnect() : connect());
+$('zero').onclick = () => { send('orient zero'); toast('今の向きを正面にしました'); };
+$('resetOffset').onclick = () => { offset.identity(); toast('ギズモ補正を戻しました'); };
+$('resetView').onclick = () => { camera.position.copy(HOME_CAM); orbit.target.set(0, 0, 0); };
+$('spaceLocal').onclick = () => { gizmo.setSpace('local'); $('spaceLocal').classList.add('sel'); $('spaceWorld').classList.remove('sel'); };
+$('spaceWorld').onclick = () => { gizmo.setSpace('world'); $('spaceWorld').classList.add('sel'); $('spaceLocal').classList.remove('sel'); };
+window.addEventListener('beforeunload', () => { if (port) send('orient off'); });
+
+// ---------- render loop ----------
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / Math.max(1, h);
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(view);
+resize();
+const want = new THREE.Quaternion();
+function frame(t) {
+  if (haveData && !dragging) {
+    want.copy(offset).multiply(target);
+    model.quaternion.slerp(want, 0.5); // smooth the ~60 Hz steps
+  }
+  if (t - lastRateT >= 1000) {
+    if (port) $('rate').textContent = Math.round((count * 1000) / (t - lastRateT)) + ' Hz';
+    count = 0; lastRateT = t;
+  }
+  orbit.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

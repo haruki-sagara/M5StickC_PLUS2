@@ -6,6 +6,7 @@
 #include "../hw/blehid.h"
 #include "../hw/extbus.h"
 #include "../hw/joystick.h"
+#include "../motion.h"
 #include "../mouse.h"
 #include "../ui/ui.h"
 #include "diag.h"
@@ -25,7 +26,8 @@ void cmdHelp() {
       "commands:\n"
       "  info                 firmware / memory / reset info\n"
       "  bat                  battery voltage and percent\n"
-      "  imu                  one IMU sample\n"
+      "  imu                  latest IMU sample + gyro bias\n"
+      "  orient [on|off|zero] attitude; on = stream \"Q w x y z\" lines (PC 3D viewer)\n"
       "  rtc                  read RTC\n"
       "  time YYYY-MM-DD HH:MM:SS   set RTC\n"
       "  i2c [int|hat|grove]  scan a bus (default: all)\n"
@@ -72,13 +74,29 @@ void cmdBat() {
 
 void cmdImu() {
   if (!M5.Imu.isEnabled()) { Serial.println("imu: not found"); return; }
-  float ax, ay, az, gx, gy, gz, t = 0;
-  M5.Imu.update();
-  M5.Imu.getAccel(&ax, &ay, &az);
-  M5.Imu.getGyro(&gx, &gy, &gz);
+  // Values come from the motion service (the only IMU reader); gyro is bias-corrected.
+  float ax, ay, az, gx, gy, gz, bx, by, bz, t = 0;
+  motion::accel(ax, ay, az);
+  motion::gyro(gx, gy, gz);
+  motion::bias(bx, by, bz);
   M5.Imu.getTemp(&t);
   Serial.printf("accel %+.3f %+.3f %+.3f g  gyro %+.1f %+.1f %+.1f dps  temp %.1f C\n", ax, ay,
                 az, gx, gy, gz, t);
+  Serial.printf("gyro bias %+.2f %+.2f %+.2f dps  learned %d  updates %lu\n", bx, by, bz,
+                motion::biasLearned(), (unsigned long)motion::biasUpdates());
+}
+
+void cmdOrient(const char* arg) {
+  if (!motion::available()) { Serial.println("orient: imu not found"); return; }
+  if (arg && !strcmp(arg, "on")) motion::setStream(true);
+  else if (arg && !strcmp(arg, "off")) motion::setStream(false);
+  else if (arg && !strcmp(arg, "zero")) motion::zero();
+  else if (arg && arg[0]) { Serial.println("usage: orient [on|off|zero]"); return; }
+  float rx, ry, rz;
+  motion::euler(rx, ry, rz);
+  motion::Quat q = motion::pose();
+  Serial.printf("orient fusing %d  stream %d  q %+.4f %+.4f %+.4f %+.4f  xyz %+.1f %+.1f %+.1f deg\n",
+                motion::fusing(), motion::streaming(), q.w, q.x, q.y, q.z, rx, ry, rz);
 }
 
 void cmdRtc() {
@@ -210,6 +228,7 @@ void execute(char* line) {
   else if (!strcmp(cmd, "info")) cmdInfo();
   else if (!strcmp(cmd, "bat")) cmdBat();
   else if (!strcmp(cmd, "imu")) cmdImu();
+  else if (!strcmp(cmd, "orient")) cmdOrient(rest);
   else if (!strcmp(cmd, "rtc")) cmdRtc();
   else if (!strcmp(cmd, "time")) cmdTime(rest);
   else if (!strcmp(cmd, "i2c")) cmdI2c(rest);

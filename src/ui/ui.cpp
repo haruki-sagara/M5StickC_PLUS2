@@ -153,6 +153,17 @@ void icon(Icon ic, int x, int y, uint32_t col) {
       g.drawLine(x + 6, y + 13, x + 10, y + 10, col);
       g.drawLine(x + 10, y + 10, x + 2, y + 3, col);
       break;
+    case Icon::Cube:  // isometric box: top rhombus + two side faces
+      g.drawLine(x + 7, y, x + 13, y + 3, col);
+      g.drawLine(x + 13, y + 3, x + 7, y + 6, col);
+      g.drawLine(x + 7, y + 6, x + 1, y + 3, col);
+      g.drawLine(x + 1, y + 3, x + 7, y, col);
+      g.drawFastVLine(x + 1, y + 3, 8, col);
+      g.drawFastVLine(x + 13, y + 3, 8, col);
+      g.drawFastVLine(x + 7, y + 6, 8, col);
+      g.drawLine(x + 1, y + 10, x + 7, y + 13, col);
+      g.drawLine(x + 13, y + 10, x + 7, y + 13, col);
+      break;
   }
 }
 

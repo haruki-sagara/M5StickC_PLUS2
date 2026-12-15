@@ -21,6 +21,9 @@ uint32_t lastActivityMs();
 // off, but does not wake or hold the screen on.
 void noteUse();
 uint32_t lastUseMs();
+// Counts as a key press for dimming / screen off (no event, no wake).
+// For screens that are watched while the body moves (the 3D view).
+void noteActivity();
 const char* name(Key k);
 Key parse(const char* s);   // "a","b","c","A","B","C" (upper = long)
 

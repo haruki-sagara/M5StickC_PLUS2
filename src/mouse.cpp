@@ -3,6 +3,7 @@
 #include "config.h"
 #include "hw/blehid.h"
 #include "hw/joystick.h"
+#include "motion.h"
 #include "sys/diag.h"
 #include "sys/input.h"
 #include "sys/settings.h"
@@ -15,12 +16,17 @@ constexpr float TILT_FULL_G = 0.45f;   // ~27 degrees = full speed
 constexpr float SCROLL_MAX = 18.0f;    // wheel notches per second at full deflection
 constexpr uint32_t REDETECT_MS = 2000;
 // A then B within this window = the A+B chord (recenter). The left press is
-// held back for this long so a chord never leaks a left click to the host.
-constexpr uint32_t CHORD_MS = 80;
+// held back for this long so a chord never leaks a left click to the host;
+// the pointer holds still meanwhile, so a drag still starts where A went down.
+// 80 ms was too short for two fingers on two faces of the body (measured on
+// the device: no physical chord registered at all).
+constexpr uint32_t CHORD_MS = 200;
 // Tilt safety: a body that is put down at an angle must not keep moving the
 // pointer. When it is still (gyro below REST_GYRO_DPS and accel varying less
 // than REST_SPAN_G) for REST_MS, the current pose becomes the new neutral.
-// Measured at rest: accel noise about +/-0.003 g, gyro below 0.6 dps.
+// Measured at rest: accel noise about +/-0.003 g. The gyro is bias-corrected
+// by the motion service (raw bias reached ~3.6 dps when warm, which kept this
+// detector from ever firing).
 constexpr float REST_GYRO_DPS = 1.5f;
 constexpr float REST_SPAN_G = 0.02f;
 constexpr uint32_t REST_MS = 800;
@@ -70,15 +76,10 @@ float shape(float v, float dead, float full) {
 
 // Returns false unless the IMU delivered a new sample (never reuses stale data).
 bool readTiltRaw(float& x, float& y, float* gyroDps = nullptr) {
-  if (!M5.Imu.isEnabled()) return false;
+  if (!motion::fresh()) return false;
   float ax, ay, az;
-  if (!M5.Imu.update()) return false;
-  M5.Imu.getAccel(&ax, &ay, &az);
-  if (gyroDps) {
-    float gx, gy, gz;
-    M5.Imu.getGyro(&gx, &gy, &gz);
-    *gyroDps = sqrtf(gx * gx + gy * gy + gz * gz);
-  }
+  motion::accel(ax, ay, az);
+  if (gyroDps) *gyroDps = motion::gyroMag();
   // Same axes as the Sensor screen's bubble, inverted: the pointer moves
   // "downhill". Flipped display = rotated 180 degrees = both axes negated.
   // NOTE: direction not yet confirmed by physically tilting the device.
@@ -232,12 +233,17 @@ void tick(uint32_t now) {
   }
   const bool aPressed = aDown && !s_aDown;
   const bool bPressed = bDown && !s_bDown;
-  // A+B chord = recenter. One of the two must have just been pressed, A must
-  // not have reported its left press yet (A then B within CHORD_MS, or both in
-  // the same tick), and B must not be scrolling (B held then A). Scrolling
-  // (B + stick) never triggers it, so a long scroll cannot recenter by accident.
-  const bool bFree = bPressed || !s_bScrolled;
-  if (!s_chord && aDown && bDown && (aPressed || bPressed) && !s_leftOn && bFree) {
+  // A+B chord = recenter. It needs a deliberate press, so holding B to scroll
+  // never recenters by itself:
+  //  - A pressed while B is down (B first, at any time; also both in the
+  //    same tick). Pressing B tilts the body, so B alone often turns into a
+  //    scroll before A arrives; a scroll in progress does not block this.
+  //  - B pressed while A's left press is still held back (A first, within
+  //    CHORD_MS). Once the left press has reached the host it is a drag.
+  if (!s_chord && bPressed && aDown && s_leftOn) {
+    diag::logf("mouse: B during drag (A held %lu ms), no recenter", (unsigned long)(now - s_aSince));
+  }
+  if (!s_chord && ((aPressed && bDown) || (bPressed && aDown && s_aPending))) {
     s_chord = true;
     s_chords++;
     s_aPending = false;
@@ -259,7 +265,12 @@ void tick(uint32_t now) {
     if (aPressed) { s_aPending = true; s_aSince = now; }
     if (s_aPending && aDown && now - s_aSince >= CHORD_MS) { s_aPending = false; s_leftOn = true; }
     if (!aDown) {
-      if (s_aPending) s_leftPulse = 2;
+      if (s_aPending) {
+        // A tap: click where A went down. Motion held back during the tap is
+        // mostly the jolt of pressing the button, so it is dropped.
+        s_leftPulse = 2;
+        s_accX = s_accY = 0;
+      }
       s_aPending = false;
       s_leftOn = false;
     }
@@ -297,13 +308,25 @@ void tick(uint32_t now) {
     return;
   }
 
+  // While A's meaning is open (click, drag or chord), the pointer holds still.
+  // Motion keeps accumulating (bounded) and follows the press if it is a drag.
+  if (s_aPending) {
+    s_accX = constrain(s_accX, -127.0f, 127.0f);
+    s_accY = constrain(s_accY, -127.0f, 127.0f);
+    s_accW = s_accP = 0;
+    return;
+  }
+
   // One report per connection interval at most (never faster than the loop).
   uint32_t minGap = blehid::connIntervalUs() / 1000;
   if (minGap < timing::LOOP_PERIOD_MS) minGap = timing::LOOP_PERIOD_MS;
   bool btnChanged = (btn != s_sentBtn);
   if (!btnChanged && now - s_lastSend < minGap) return;
 
-  int8_t dx = take(s_accX), dy = take(s_accY), w = take(s_accW), p = take(s_accP);
+  // A button change goes out alone, so the host applies it before any motion
+  // (a drag starts exactly where the button went down).
+  int8_t dx = 0, dy = 0, w = 0, p = 0;
+  if (!btnChanged) { dx = take(s_accX); dy = take(s_accY); w = take(s_accW); p = take(s_accP); }
   if (!btnChanged && !dx && !dy && !w && !p) return;
   if (blehid::sendMouse(btn, dx, dy, w, p)) {
     s_sentBtn = btn;
