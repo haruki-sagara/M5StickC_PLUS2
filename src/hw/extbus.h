@@ -1,0 +1,20 @@
+#pragma once
+#include <Arduino.h>
+
+// External I2C buses. HAT (G0/G26) and Grove (G32/G33) share one hardware
+// port (M5.Ex_I2C, I2C_NUM_0), switched on demand. The internal bus
+// (IMU 0x68 / RTC 0x51, G21/G22) is M5.In_I2C and is only scanned.
+enum class Bus : uint8_t { Internal, Hat, Grove };
+
+namespace extbus {
+
+bool select(Bus b);   // Internal is always available; Hat/Grove re-pin Ex_I2C
+Bus current();
+// Fills found[] with up to maxFound addresses, returns the count.
+int scan(Bus b, uint8_t* found, int maxFound);
+bool probe(Bus b, uint8_t addr);
+bool readReg(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len, uint32_t freq = 100000);
+bool writeReg(uint8_t addr, uint8_t reg, const uint8_t* buf, size_t len, uint32_t freq = 100000);
+const char* name(Bus b);
+
+}  // namespace extbus

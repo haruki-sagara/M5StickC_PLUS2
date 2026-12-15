@@ -1,0 +1,11 @@
+# PlatformIO build output and downloaded libraries
+.pio/
+.vscode/
+
+# Factory flash dump: M5Stack's firmware plus this unit's own data (NVS etc.).
+# Not redistributable; dump your own with the command in FIRMWARE.md.
+backup/*.bin
+
+# Python
+__pycache__/
+*.pyc
