@@ -232,10 +232,12 @@ void tick(uint32_t now) {
   }
   const bool aPressed = aDown && !s_aDown;
   const bool bPressed = bDown && !s_bDown;
-  // A+B chord = recenter. Either A then B within CHORD_MS (left not sent yet),
-  // or B held without scrolling and then A. Scrolling (B + stick) never
-  // triggers it, so a long scroll can no longer recenter by accident.
-  if (!s_chord && ((bPressed && s_aPending) || (aPressed && s_bDown && !s_bScrolled))) {
+  // A+B chord = recenter. One of the two must have just been pressed, A must
+  // not have reported its left press yet (A then B within CHORD_MS, or both in
+  // the same tick), and B must not be scrolling (B held then A). Scrolling
+  // (B + stick) never triggers it, so a long scroll cannot recenter by accident.
+  const bool bFree = bPressed || !s_bScrolled;
+  if (!s_chord && aDown && bDown && (aPressed || bPressed) && !s_leftOn && bFree) {
     s_chord = true;
     s_chords++;
     s_aPending = false;
