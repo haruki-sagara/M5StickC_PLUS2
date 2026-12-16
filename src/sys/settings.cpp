@@ -6,7 +6,7 @@
 namespace settings {
 namespace {
 
-constexpr uint16_t BLOB_VERSION = 2;
+constexpr uint16_t BLOB_VERSION = 4;
 constexpr const char* NS = "stickbase";
 constexpr const char* KEY = "cfg";
 
@@ -17,14 +17,14 @@ struct Blob {
   uint32_t crc;
 };
 
-// v1 layout (firmware 0.1.0), kept to migrate stored settings forward.
-struct SettingsV1 {
-  uint8_t brightness, dimAfter, offAfter, autoPowerOff, flip, beep;
-};
-struct BlobV1 {
+// Older layouts are prefixes of Settings: fields are only ever appended and
+// all are uint8_t. An old blob is copied over the defaults byte for byte.
+//   v1 (0.1.0) 6 bytes, v2 (0.2.0 - 0.4.0) 9 bytes, v3 (0.5.0 dev) 14 bytes
+template <size_t N>
+struct OldBlob {
   uint16_t version;
   uint16_t size;
-  SettingsV1 data;
+  uint8_t data[N];
   uint32_t crc;
 };
 
@@ -46,6 +46,8 @@ Settings defaults() {
   s.ble = 1;
   s.mouseSpeed = 2;  // 800 px/s
   s.tilt = 1;
+  s.stickSpeed = 2;
+  s.menuTilt = 1;
   return s;
 }
 
@@ -60,6 +62,14 @@ void sanitize(Settings& s) {
   if (s.ble > 1) s.ble = d.ble;
   if (s.mouseSpeed >= count(kMouseSpeeds)) s.mouseSpeed = d.mouseSpeed;
   if (s.tilt > 1) s.tilt = d.tilt;
+  if (s.stickSpeed >= count(kMouseSpeeds)) s.stickSpeed = d.stickSpeed;
+  if (s.gyroInvX > 1) s.gyroInvX = 0;
+  if (s.gyroInvY > 1) s.gyroInvY = 0;
+  if (s.stickInvX > 1) s.stickInvX = 0;
+  if (s.stickInvY > 1) s.stickInvY = 0;
+  if (s.gyroUp > 3) s.gyroUp = 0;
+  if (s.stickUp > 3) s.stickUp = 0;
+  if (s.menuTilt > 1) s.menuTilt = d.menuTilt;
 }
 
 template <typename T>
@@ -67,17 +77,13 @@ uint32_t crcOf(const T& s) {
   return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(&s), sizeof(s));
 }
 
-// Returns true when a valid v1 blob was found and copied into `out`.
-bool loadV1(Preferences& p, Settings& out) {
-  BlobV1 b{};
+template <size_t N>
+bool loadOld(Preferences& p, uint16_t version, Settings& out) {
+  static_assert(N < sizeof(Settings), "old layouts are shorter");
+  OldBlob<N> b{};
   if (p.getBytesLength(KEY) != sizeof(b) || p.getBytes(KEY, &b, sizeof(b)) != sizeof(b)) return false;
-  if (b.version != 1 || b.size != sizeof(SettingsV1) || b.crc != crcOf(b.data)) return false;
-  out.brightness = b.data.brightness;
-  out.dimAfter = b.data.dimAfter;
-  out.offAfter = b.data.offAfter;
-  out.autoPowerOff = b.data.autoPowerOff;
-  out.flip = b.data.flip;
-  out.beep = b.data.beep;
+  if (b.version != version || b.size != N || b.crc != esp_rom_crc32_le(0, b.data, N)) return false;
+  memcpy(&out, b.data, N);
   return true;
 }
 
@@ -97,13 +103,17 @@ void begin(bool useDefaults) {
   }
   Blob b{};
   size_t n = p.getBytesLength(KEY) == sizeof(b) ? p.getBytes(KEY, &b, sizeof(b)) : 0;
-  if (n != sizeof(b) && loadV1(p, s_cur)) {
-    p.end();
-    sanitize(s_cur);
-    s_dirty = true;  // rewritten as v2 on the next save
-    saveIfDirty();
-    diag::logf("settings: migrated v1 -> v%u", BLOB_VERSION);
-    return;
+  if (n != sizeof(b)) {
+    int from = loadOld<14>(p, 3, s_cur) ? 3 : loadOld<9>(p, 2, s_cur) ? 2 : loadOld<6>(p, 1, s_cur) ? 1 : 0;
+    if (from) {
+      if (from < 3) s_cur.stickSpeed = s_cur.mouseSpeed;  // both mice start at the old shared speed
+      p.end();
+      sanitize(s_cur);
+      s_dirty = true;  // rewritten in the current layout now
+      saveIfDirty();
+      diag::logf("settings: migrated v%d -> v%u", from, BLOB_VERSION);
+      return;
+    }
   }
   p.end();
   if (n != sizeof(b) || b.version != BLOB_VERSION || b.size != sizeof(Settings) ||
@@ -147,9 +157,10 @@ void resetToDefaults() {
 }
 
 void print(Print& out) {
-  out.printf("brightness=%u dim=%u off=%u apo=%u flip=%u beep=%u ble=%u speed=%u tilt=%u\n",
+  out.printf("brightness=%u dim=%u off=%u apo=%u flip=%u beep=%u ble=%u speed=%u sspeed=%u gix=%u giy=%u six=%u siy=%u gup=%u sup=%u mtilt=%u\n",
              s_cur.brightness, s_cur.dimAfter, s_cur.offAfter, s_cur.autoPowerOff, s_cur.flip,
-             s_cur.beep, s_cur.ble, s_cur.mouseSpeed, s_cur.tilt);
+             s_cur.beep, s_cur.ble, s_cur.mouseSpeed, s_cur.stickSpeed, s_cur.gyroInvX, s_cur.gyroInvY,
+             s_cur.stickInvX, s_cur.stickInvY, s_cur.gyroUp, s_cur.stickUp, s_cur.menuTilt);
 }
 
 bool setByName(const char* name, int v) {
@@ -163,7 +174,14 @@ bool setByName(const char* name, int v) {
   else if (!strcmp(name, "beep")) t.beep = v;
   else if (!strcmp(name, "ble")) t.ble = v;
   else if (!strcmp(name, "speed")) t.mouseSpeed = v;
-  else if (!strcmp(name, "tilt")) t.tilt = v;
+  else if (!strcmp(name, "sspeed")) t.stickSpeed = v;
+  else if (!strcmp(name, "gix")) t.gyroInvX = v;
+  else if (!strcmp(name, "giy")) t.gyroInvY = v;
+  else if (!strcmp(name, "six")) t.stickInvX = v;
+  else if (!strcmp(name, "siy")) t.stickInvY = v;
+  else if (!strcmp(name, "gup")) t.gyroUp = v;
+  else if (!strcmp(name, "sup")) t.stickUp = v;
+  else if (!strcmp(name, "mtilt")) t.menuTilt = v;
   else return false;
   Settings check = t;
   sanitize(check);
@@ -177,6 +195,6 @@ uint8_t brightnessValue() { return kBrightnessLevels[s_cur.brightness]; }
 uint32_t dimAfterMs() { return kDimOptions[s_cur.dimAfter] * 1000UL; }
 uint32_t screenOffMs() { return kScreenOffOptions[s_cur.offAfter] * 1000UL; }
 uint32_t autoPowerOffMs() { return kAutoPowerOffOptions[s_cur.autoPowerOff] * 60000UL; }
-uint16_t mouseSpeedPxPerS() { return kMouseSpeeds[s_cur.mouseSpeed]; }
+uint16_t mouseSpeedPxPerS(bool stick) { return kMouseSpeeds[stick ? s_cur.stickSpeed : s_cur.mouseSpeed]; }
 
 }  // namespace settings

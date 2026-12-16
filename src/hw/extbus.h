@@ -15,6 +15,9 @@ int scan(Bus b, uint8_t* found, int maxFound);
 bool probe(Bus b, uint8_t addr);
 bool readReg(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len, uint32_t freq = 100000);
 bool writeReg(uint8_t addr, uint8_t reg, const uint8_t* buf, size_t len, uint32_t freq = 100000);
+// Register read as write(reg)+STOP, then a separate read (some HAT MCUs
+// do not answer a repeated start).
+bool readRegStop(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len, uint32_t freq = 100000);
 const char* name(Bus b);
 
 }  // namespace extbus

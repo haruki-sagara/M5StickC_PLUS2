@@ -16,6 +16,9 @@ class Screen {
   // Polled every tick while visible; return true to redraw now. Lets a live
   // screen redraw only when what it shows actually changed.
   virtual bool changed() { return false; }
+  // Button-free navigation (nav.h): 0 none, 1 stick press = A, 2 list
+  // (stick and flick move through it).
+  virtual uint8_t navMode() const { return 0; }
 };
 
 namespace app {

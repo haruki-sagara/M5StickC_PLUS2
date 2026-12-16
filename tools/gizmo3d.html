@@ -5,10 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>StickBase 3D ギズモ</title>
 <!--
-  StickBase の姿勢を USB シリアル (Web Serial) で受け取り、3D モデルと回転ギズモを
-  本体の向きに合わせて動かすページ。Chrome / Edge で開く (file:// のままで可)。
-  本体側: 接続すると "orient on" を送り、"Q w x y z" 行 (front 基準の姿勢) を受け取る。
-  three.js は CDN から読み込む (要インターネット)。
+  StickBase の姿勢を受け取り、3D モデルと回転ギズモを本体と同じ向きに動かすページ。
+  Chrome / Edge で開く (file:// のままで可)。three.js は CDN から読み込む (要インターネット)。
+  - Bluetooth (既定): 本体で「3D 姿勢」を開くと、マウスと同じ BLE 接続でゲームパッドとして
+    姿勢を送り続ける (軸 X,Y,Z,Rx = w,x,y,z、ボタン 1-8 = flags)。ページは Gamepad API で
+    待ち受けるだけ: 機器の選択も許可も要らない。向き合わせは本体の A。
+  - USB (予備): Web Serial で "orient on" を送り、"Q w x y z" 行を受け取る。
+  どちらも姿勢は「ビュー座標」: x 右 / y 上 (重力の逆) / z 手前。本体の軸は M5Stack の軸図どおり
+  (+X 短辺・UI の上、+Y 長辺・画面側の端、+Z 画面の外)。
 -->
 <style>
   :root {
@@ -36,6 +40,7 @@
   button:disabled { opacity: .45; cursor: default; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 600; }
   button.primary:hover:not(:disabled) { background: #ff9a3c; }
+  button.ghost { background: transparent; color: var(--sub); }
   button svg { width: 16px; height: 16px; flex: none; }
   #view { position: relative; min-height: 0; }
   #view canvas { display: block; width: 100%; height: 100%; }
@@ -48,8 +53,9 @@
   .rows { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: center; }
   .rows .k { color: var(--sub); }
   .rows .v { text-align: right; font-variant-numeric: tabular-nums; }
-  .axis { display: inline-flex; align-items: center; gap: 6px; }
-  .axis i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .legend { display: flex; gap: 12px; color: var(--sub); font-size: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
   .stack { display: flex; flex-direction: column; gap: 8px; }
   .stack button { width: 100%; justify-content: flex-start; }
   .note { color: var(--sub); font-size: 12px; margin: 0; }
@@ -79,36 +85,41 @@
   </h1>
   <span id="status" class="pill"><span class="dot"></span><span id="statusText">未接続</span></span>
   <span class="grow"></span>
-  <button id="connect" class="primary">
+  <button id="usb" class="ghost" title="USB ケーブルでつなぐ (Bluetooth が使えないとき)">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 7V3M15 7V3M6 7h12v5a6 6 0 0 1-12 0zM12 18v3"/></svg>
-    <span>USBで接続</span>
+    <span>USB</span>
   </button>
 </header>
 
 <div id="view">
   <div id="empty">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 18h4"/></svg>
-    <div>本体を USB でつないで「USBで接続」を押してください</div>
-    <div style="font-size:12px">接続中は本体を傾けるとモデルとギズモが同じ向きに回ります</div>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7l10 10-5 5V2l5 5L7 17"/></svg>
+    <div id="emptyMain">本体のメニューで「3D 姿勢」を開くと、ここが動き出します</div>
+    <div style="font-size:12px">マウスとしてペアリング済みなら設定は要りません。このページは開いたままで待ち受けます</div>
   </div>
 </div>
 
 <aside>
   <section>
-    <h2>姿勢（正面からの回転）</h2>
+    <h2>本体の姿勢</h2>
     <div class="rows">
-      <span class="k axis"><i style="background:var(--x)"></i>X</span><span class="v" id="ax">-</span>
-      <span class="k axis"><i style="background:var(--y)"></i>Y</span><span class="v" id="ay">-</span>
-      <span class="k axis"><i style="background:var(--z)"></i>Z</span><span class="v" id="az">-</span>
-      <span class="k">受信</span><span class="v" id="rate">-</span>
+      <span class="k">向き（左右）</span><span class="v" id="ayaw">-</span>
+      <span class="k">傾き（上下）</span><span class="v" id="apitch">-</span>
+      <span class="k">ひねり</span><span class="v" id="aroll">-</span>
+      <span class="k">更新</span><span class="v" id="rate">-</span>
+      <span class="k">ジャイロ補正</span><span class="v" id="bias">-</span>
+    </div>
+  </section>
+  <section>
+    <h2>本体の軸（ギズモの色）</h2>
+    <div class="legend">
+      <span><i style="background:var(--x)"></i>X 短辺</span>
+      <span><i style="background:var(--y)"></i>Y 長辺</span>
+      <span><i style="background:var(--z)"></i>Z 画面</span>
     </div>
   </section>
   <section class="stack">
     <h2>操作</h2>
-    <button id="zero" disabled>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-      今の向きを正面にする
-    </button>
     <button id="resetOffset">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
       ギズモ補正を戻す
@@ -117,7 +128,8 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
       視点を戻す
     </button>
-    <p class="note">ギズモのリングをドラッグすると、本体との向きのずれを補正できます（ドラッグ中は同期を止めます）。本体の A ボタンでも正面を合わせられます（3D 姿勢画面）。</p>
+    <p class="note">傾きは重力で決まるので常に本体と同じです。左右の向きだけは時間とともにずれるので、本体の画面を自分に向けて本体の A を押すと合わせ直せます。</p>
+    <p class="note">ギズモのリングをドラッグすると表示の向きを補正できます（ドラッグ中は同期を止めます）。</p>
   </section>
   <section>
     <h2>ギズモの軸</h2>
@@ -148,10 +160,10 @@ function toast(msg, bad = false) {
   t.querySelector('span').textContent = msg;
   t.className = 'show' + (bad ? ' bad' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = bad ? 'bad' : ''), 2200);
+  toastTimer = setTimeout(() => (t.className = bad ? 'bad' : ''), 2600);
 }
 
-// ---------- scene ----------
+// ---------- scene (three.js axes = view frame: x right, y up, z toward you) ----------
 const view = $('view');
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(window.devicePixelRatio);
@@ -159,35 +171,36 @@ view.prepend(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0e1116);
 const camera = new THREE.PerspectiveCamera(40, 1, 1, 2000);
-const HOME_CAM = new THREE.Vector3(0, 30, 150);
+const HOME_CAM = new THREE.Vector3(0, 55, 140);   // a little above, like looking at a desk
 camera.position.copy(HOME_CAM);
 const orbit = new OrbitControls(camera, renderer.domElement);
 orbit.enableDamping = true;
 
 scene.add(new THREE.HemisphereLight(0xffffff, 0x223044, 1.6));
 const sun = new THREE.DirectionalLight(0xffffff, 2.2);
-sun.position.set(-60, 90, 120);
+sun.position.set(-60, 120, 100);
 scene.add(sun);
-const grid = new THREE.GridHelper(240, 24, 0x2a313c, 0x1a1f27);
+const grid = new THREE.GridHelper(240, 24, 0x2a313c, 0x1a1f27);  // the floor: world horizontal
 grid.position.y = -45;
 scene.add(grid);
 
-// Model of the body in three.js axes (mm): long side along x, short side
-// along y, thickness along z, display on +z.
-// Device (IMU) axes map as X -> +y, Y -> -x, Z -> +z (a 90 degree turn about z).
+// Model in body (IMU) axes, mm: X short side (top of the UI), Y long side
+// (toward the screen end), Z thickness (out of the screen).
 const model = new THREE.Group();
 const bodyMat = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.55, metalness: 0.05 });
-const body = new THREE.Mesh(new THREE.BoxGeometry(48, 24, 13.5), bodyMat);
-model.add(body);
+model.add(new THREE.Mesh(new THREE.BoxGeometry(24, 48, 13.5), bodyMat));
 function plate(w, h, color, x, y, z = 6.76) {
   const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color, roughness: 0.4 }));
   m.position.set(x, y, z);
   model.add(m);
   return m;
 }
-plate(26, 14, 0x18202a, 8, 0);          // display (device Y -21..5, X -7..7)
-plate(26, 2, 0xff8a1f, 8, 6, 6.77);      // status-bar stripe on the display's top edge (device +X)
-plate(8, 10, 0xc9ced6, -15, 0);         // button A (device +Y end)
+plate(14, 26, 0x18202a, 0, 8);             // display: X -7..7, Y -5..21
+plate(2, 26, 0xff8a1f, 6, 8, 6.77);        // status-bar stripe on the UI's top edge (+X)
+plate(10, 8, 0xc9ced6, 0, -15);            // button A, toward the USB end (-Y)
+const usb = new THREE.Mesh(new THREE.BoxGeometry(9, 1, 3.5), new THREE.MeshStandardMaterial({ color: 0x30363f }));
+usb.position.set(0, -24.2, 0);             // USB-C port on the -Y end face
+model.add(usb);
 model.add(new THREE.AxesHelper(34));
 scene.add(model);
 
@@ -199,40 +212,39 @@ gizmo.attach(model);
 scene.add(gizmo.getHelper());
 
 // ---------- pose sync ----------
-const M = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
-const Minv = M.clone().invert();
-const target = new THREE.Quaternion();     // device pose in three axes
+const target = new THREE.Quaternion();     // body -> view, from the device
 const offset = new THREE.Quaternion();     // gizmo correction
 let dragging = false;
-let port = null, reader = null, writer = null, lastQ = 0, keepAlive = 0;
-let haveData = false;
+let haveData = false, lastQ = 0, count = 0, lastRateT = performance.now();
+let link = null;                           // 'ble' | 'usb' | null
 
 gizmo.addEventListener('dragging-changed', (e) => {
   dragging = e.value;
   orbit.enabled = !e.value;
   if (!e.value) {
-    // keep what the user set: model = offset * device
-    offset.copy(model.quaternion).multiply(target.clone().invert());
+    offset.copy(model.quaternion).multiply(target.clone().invert());  // model = offset * device
     toast('ギズモで向きを補正しました');
   }
 });
 
-const deg = (r) => (r * 180) / Math.PI;
-function showEuler(w, x, y, z) {
-  const rx = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
-  const s = Math.max(-1, Math.min(1, 2 * (w * y - z * x)));
-  const ry = Math.asin(s);
-  const rz = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
-  const f = (v) => (v >= 0 ? '+' : '') + Math.round(deg(v)) + '°';
-  $('ax').textContent = f(rx); $('ay').textContent = f(ry); $('az').textContent = f(rz);
+// Same numbers as the device's 3D screen, from the UI-right (long side) and
+// the screen normal: 0/0/0 = upright, screen facing you; steady when flat.
+const deg = (r) => Math.round((r * 180) / Math.PI) || 0;
+const sgn = (v) => (v >= 0 ? '+' : '') + v + '°';
+const clamp1 = (v) => Math.max(-1, Math.min(1, v));
+function showAngles(q, flip) {
+  const r = new THREE.Vector3(0, flip ? 1 : -1, 0).applyQuaternion(q);
+  const f = new THREE.Vector3(0, 0, 1).applyQuaternion(q);
+  $('ayaw').textContent = sgn(deg(Math.atan2(-r.z, r.x)));       // + = turned right
+  $('apitch').textContent = sgn(deg(Math.asin(clamp1(f.y))));    // + = screen up
+  $('aroll').textContent = sgn(-deg(Math.asin(clamp1(r.y))));    // + = clockwise
 }
 
-let count = 0, lastRateT = performance.now();
-function feed(w, x, y, z) {
+function feed(w, x, y, z, flags = -1) {
   if (![w, x, y, z].every(Number.isFinite)) return;
-  const qd = new THREE.Quaternion(x, y, z, w).normalize();
-  target.copy(M).multiply(qd).multiply(Minv);
-  showEuler(w, x, y, z);
+  target.set(x, y, z, w).normalize();
+  showAngles(target, flags >= 0 && (flags & 4) !== 0);
+  if (flags >= 0) $('bias').textContent = (flags & 1) ? '済' : '静止待ち';
   count++;
   lastQ = performance.now();
   if (!haveData) { haveData = true; $('empty').style.display = 'none'; model.quaternion.copy(offset).multiply(target); }
@@ -242,13 +254,42 @@ window.stickGizmo = { feed }; // test hook
 const qParam = new URLSearchParams(location.search).get('q');
 if (qParam) { const p = qParam.split(',').map(Number); if (p.length === 4) feed(...p); }
 
-// ---------- Web Serial ----------
 function setStatus(cls, text) { $('status').className = 'pill ' + cls; $('statusText').textContent = text; }
-async function send(line) {
+function setConnected(kind) {
+  link = kind;
+  $('usb').querySelector('span').textContent = kind === 'usb' ? 'USB を切断' : 'USB';
+  if (!kind) { setStatus('', '本体待ち'); $('rate').textContent = '-'; }
+}
+
+// ---------- Bluetooth (the 3D app sends its pose as a game pad) ----------
+// Chrome names it "... (Vendor: 303a Product: 8001)". No picker, no permission:
+// the page only listens, and starts moving when the device starts sending.
+const isStick = (p) => p && p.axes.length >= 4 && /303a/i.test(p.id) && /8001/i.test(p.id);
+let padTs = -1, padSeen = false;
+function pollPad(now) {
+  if (link === 'usb' || !navigator.getGamepads) return;
+  let pad = null;
+  for (const p of navigator.getGamepads()) if (isStick(p)) { pad = p; break; }
+  if (pad && pad.timestamp !== padTs) {
+    padTs = pad.timestamp;
+    let flags = 0;
+    pad.buttons.forEach((b, i) => { if (b.pressed && i < 8) flags |= 1 << i; });
+    feed(pad.axes[0], pad.axes[1], pad.axes[2], pad.axes[3], flags);
+  }
+  if (pad && !padSeen) { padSeen = true; toast('StickBase の姿勢を受け取りました'); }
+  if (now - lastQ < 800) setStatus('on', 'Bluetooth で同期中');
+  else if (pad) setStatus('wait', '停止中（本体で 3D 姿勢を開いてください）');
+  else setStatus('', '本体待ち');
+}
+window.addEventListener('gamepaddisconnected', (e) => { if (isStick(e.gamepad)) padSeen = false; });
+
+// ---------- USB (Web Serial, spare) ----------
+let port = null, reader = null, writer = null, usbKeep = 0;
+async function usbSend(line) {
   if (!writer) return;
   try { await writer.write(new TextEncoder().encode(line + '\n')); } catch (_) {}
 }
-async function connect() {
+async function usbConnect() {
   if (!('serial' in navigator)) { toast('このブラウザは USB シリアルに対応していません（Chrome / Edge で開いてください）', true); return; }
   try {
     port = await navigator.serial.requestPort();
@@ -259,15 +300,14 @@ async function connect() {
     return;
   }
   writer = port.writable.getWriter();
+  setConnected('usb');
   setStatus('wait', '受信待ち');
-  $('connect').querySelector('span').textContent = '切断';
-  $('zero').disabled = false;
-  await send('orient on');
+  await usbSend('orient on');
   // The board may reboot when the port opens: ask again until lines arrive.
-  keepAlive = setInterval(() => { if (performance.now() - lastQ > 1500) { setStatus('wait', '受信待ち'); send('orient on'); } }, 1500);
-  readLoop();
+  usbKeep = setInterval(() => { if (performance.now() - lastQ > 1500) { setStatus('wait', '受信待ち'); usbSend('orient on'); } }, 1500);
+  usbRead();
 }
-async function readLoop() {
+async function usbRead() {
   const dec = new TextDecoder();
   let buf = '';
   try {
@@ -284,7 +324,7 @@ async function readLoop() {
             buf = buf.slice(i + 1);
             if (line.startsWith('Q ')) {
               const p = line.slice(2).split(/\s+/).map(Number);
-              if (p.length === 4) { feed(p[0], p[1], p[2], p[3]); setStatus('on', '同期中'); }
+              if (p.length === 4) { feed(p[0], p[1], p[2], p[3]); setStatus('on', 'USB で同期中'); }
             }
           }
           if (buf.length > 4096) buf = '';
@@ -294,30 +334,29 @@ async function readLoop() {
   } catch (e) {
     if (port) toast('受信が止まりました: ' + e.message, true);
   }
-  if (port) disconnect(true);
+  if (port) usbClose(true);
 }
-async function disconnect(lost = false) {
-  clearInterval(keepAlive);
+async function usbClose(lost = false) {
+  clearInterval(usbKeep);
   const p = port;
-  if (!lost) await send('orient off');
+  if (!lost) await usbSend('orient off');
   port = null;
   try { if (reader) await reader.cancel(); } catch (_) {}
   try { if (writer) writer.releaseLock(); } catch (_) {}
   writer = null;
   try { if (p) await p.close(); } catch (_) {}
-  setStatus('', '未接続');
-  $('connect').querySelector('span').textContent = 'USBで接続';
-  $('zero').disabled = true;
-  $('rate').textContent = '-';
-  if (lost) toast('本体との接続が切れました', true);
+  setConnected(null);
+  if (lost) toast('本体との USB 接続が切れました', true);
 }
-$('connect').onclick = () => (port ? disconnect() : connect());
-$('zero').onclick = () => { send('orient zero'); toast('今の向きを正面にしました'); };
+
+// ---------- controls ----------
+$('usb').onclick = () => (link === 'usb' ? usbClose() : usbConnect());
 $('resetOffset').onclick = () => { offset.identity(); toast('ギズモ補正を戻しました'); };
 $('resetView').onclick = () => { camera.position.copy(HOME_CAM); orbit.target.set(0, 0, 0); };
 $('spaceLocal').onclick = () => { gizmo.setSpace('local'); $('spaceLocal').classList.add('sel'); $('spaceWorld').classList.remove('sel'); };
 $('spaceWorld').onclick = () => { gizmo.setSpace('world'); $('spaceWorld').classList.add('sel'); $('spaceLocal').classList.remove('sel'); };
-window.addEventListener('beforeunload', () => { if (port) send('orient off'); });
+window.addEventListener('pagehide', () => { if (link === 'usb') usbSend('orient off'); });
+setConnected(null);
 
 // ---------- render loop ----------
 function resize() {
@@ -330,12 +369,13 @@ new ResizeObserver(resize).observe(view);
 resize();
 const want = new THREE.Quaternion();
 function frame(t) {
+  pollPad(t);
   if (haveData && !dragging) {
     want.copy(offset).multiply(target);
-    model.quaternion.slerp(want, 0.5); // smooth the ~60 Hz steps
+    model.quaternion.slerp(want, 0.5); // smooth the ~50 Hz steps
   }
   if (t - lastRateT >= 1000) {
-    if (port) $('rate').textContent = Math.round((count * 1000) / (t - lastRateT)) + ' Hz';
+    $('rate').textContent = count ? Math.round((count * 1000) / (t - lastRateT)) + ' Hz' : '-';
     count = 0; lastRateT = t;
   }
   orbit.update();

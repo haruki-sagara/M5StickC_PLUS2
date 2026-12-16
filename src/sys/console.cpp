@@ -32,14 +32,15 @@ void cmdHelp() {
       "  time YYYY-MM-DD HH:MM:SS   set RTC\n"
       "  i2c [int|hat|grove]  scan a bus (default: all)\n"
       "  hat                  detect joystick HAT and read once\n"
-      "  ble [on|off|forget]  Bluetooth status / switch / delete pairings\n"
+      "  i2cr <addr> <reg> <n> [s]  read n bytes from the HAT bus (hex; s = stop between)\n"
+      "  ble [on|off|forget|refresh]  Bluetooth status / switch / delete pairings / host re-reads GATT\n"
       "  mouse [skew|press a|b|ab|none]  engine status / tests (tilt auto-zero, button hold)\n"
       "  hid <btn> <dx> <dy> [wheel] [pan]   send one raw mouse report (test)"
       "  key a|b|c|A|B|C      inject a button (upper case = long press)\n"
       "  screen               current screen name\n"
       "  shot                 dump the frame buffer (see tools/screenshot.py)\n"
       "  cfg                  print settings\n"
-      "  set <name> <value>   brightness|dim|off|apo|flip|beep|ble|speed|tilt (index)\n"
+      "  set <name> <value>   brightness|dim|off|apo|flip|beep|ble|speed|sspeed|gix|giy|six|siy|gup|sup|mtilt\n"
       "  save                 write settings to NVS\n"
       "  log                  recent log lines\n"
       "  stat                 reset loop timing statistics\n"
@@ -92,11 +93,12 @@ void cmdOrient(const char* arg) {
   else if (arg && !strcmp(arg, "off")) motion::setStream(false);
   else if (arg && !strcmp(arg, "zero")) motion::zero();
   else if (arg && arg[0]) { Serial.println("usage: orient [on|off|zero]"); return; }
-  float rx, ry, rz;
-  motion::euler(rx, ry, rz);
+  float yaw, pitch, roll;
+  motion::euler(yaw, pitch, roll);
   motion::Quat q = motion::pose();
-  Serial.printf("orient fusing %d  stream %d  q %+.4f %+.4f %+.4f %+.4f  xyz %+.1f %+.1f %+.1f deg\n",
-                motion::fusing(), motion::streaming(), q.w, q.x, q.y, q.z, rx, ry, rz);
+  Serial.printf("orient fusing %d  stream %d  ble %d (sent %lu)  q %+.4f %+.4f %+.4f %+.4f  yaw %+.1f pitch %+.1f roll %+.1f deg\n",
+                motion::fusing(), motion::streaming(), motion::sendingBle(),
+                (unsigned long)blehid::orientSent(), q.w, q.x, q.y, q.z, yaw, pitch, roll);
 }
 
 void cmdRtc() {
@@ -141,6 +143,20 @@ void cmdI2c(const char* arg) {
   else Serial.println("usage: i2c [int|hat|grove]");
 }
 
+void cmdI2cRead(const char* arg) {
+  unsigned a = 0, r = 0, n = 0; char mode[4] = "";
+  if (!arg || sscanf(arg, "%x %x %u %3s", &a, &r, &n, mode) < 3 || n == 0 || n > 16) {
+    Serial.println("usage: i2cr <addr> <reg> <n 1..16> [s]");
+    return;
+  }
+  uint8_t buf[16] = {0};
+  if (!extbus::select(Bus::Hat)) { Serial.println("bus error"); return; }
+  bool ok = mode[0] == 's' ? extbus::readRegStop(a, r, buf, n) : extbus::readReg(a, r, buf, n);
+  Serial.printf("%s:", ok ? "ok" : "fail");
+  for (unsigned i = 0; i < n; ++i) Serial.printf(" %02X", buf[i]);
+  Serial.println();
+}
+
 void cmdHat() {
   joystick::Type t = joystick::detect();
   Serial.printf("hat: %s\n", joystick::typeName(t));
@@ -161,8 +177,11 @@ void cmdBle(const char* arg) {
       else blehid::setEnabled(false);
     } else if (!strcmp(arg, "forget")) {
       blehid::forgetAll();
+    } else if (!strcmp(arg, "refresh")) {
+      blehid::refreshHost();
+      Serial.println("ble: service changed sent");
     } else {
-      Serial.println("usage: ble [on|off|forget]");
+      Serial.println("usage: ble [on|off|forget|refresh]");
       return;
     }
     app::invalidate();
@@ -187,7 +206,7 @@ void cmdMouse(const char* arg) {
   Serial.printf("mouse active %d  source %s  v %+.2f %+.2f  buttons %u  scroll %d  speed %u px/s  autozero %lu  chords %lu\n",
                 mouse::active(), mouse::active() ? (mouse::source() == mouse::Source::Joystick ? "hat" : mouse::source() == mouse::Source::Tilt ? "tilt" : "none") : "-",
                 mouse::vx(), mouse::vy(), mouse::buttons(), mouse::scrolling(),
-                settings::mouseSpeedPxPerS(), (unsigned long)mouse::autoZeros(),
+                settings::mouseSpeedPxPerS(mouse::mode() == mouse::Mode::Stick), (unsigned long)mouse::autoZeros(),
                 (unsigned long)mouse::chordCount());
 }
 
@@ -232,6 +251,7 @@ void execute(char* line) {
   else if (!strcmp(cmd, "rtc")) cmdRtc();
   else if (!strcmp(cmd, "time")) cmdTime(rest);
   else if (!strcmp(cmd, "i2c")) cmdI2c(rest);
+  else if (!strcmp(cmd, "i2cr")) cmdI2cRead(rest);
   else if (!strcmp(cmd, "hat")) cmdHat();
   else if (!strcmp(cmd, "ble")) cmdBle(rest);
   else if (!strcmp(cmd, "mouse")) cmdMouse(rest);
@@ -248,7 +268,7 @@ void execute(char* line) {
     char* name = rest ? strtok(rest, " ") : nullptr;
     char* val = name ? strtok(nullptr, " ") : nullptr;
     if (!name || !val || !settings::setByName(name, atoi(val))) {
-      Serial.println("usage: set <brightness|dim|off|apo|flip|beep|ble|speed|tilt> <index>  (range checked)");
+      Serial.println("usage: set <brightness|dim|off|apo|flip|beep|ble|speed|sspeed|gix|giy|six|siy|gup|sup|mtilt> <index>  (range checked)");
     } else {
       ui::applyRotation(settings::get().flip);
       power::applyBrightness();

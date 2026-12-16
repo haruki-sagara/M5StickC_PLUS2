@@ -6,6 +6,7 @@
 #include "hw/joystick.h"
 #include "motion.h"
 #include "mouse.h"
+#include "nav.h"
 #include "sys/diag.h"
 #include "sys/power.h"
 #include "sys/settings.h"
@@ -64,6 +65,7 @@ Screen* mouseScreen();
 class HomeScreen : public Screen {
  public:
   const char* name() const override { return "home"; }
+  uint8_t navMode() const override { return nav::PRESS; }  // stick press opens the menu
   uint32_t refreshMs() const override { return 500; }
   void onKey(Key k) override {
     if (k == Key::A) app::push(menuScreen());
@@ -122,12 +124,15 @@ class HomeScreen : public Screen {
   }
 };
 
+// Two mouse apps share this screen and the pointer engine; each uses only its
+// own input: body tilt (Gyro) or the joystick HAT (Stick).
 class MouseScreen : public Screen {
  public:
-  const char* name() const override { return "mouse"; }
+  MouseScreen(mouse::Mode m, const char* id, const char* title) : mode_(m), id_(id), title_(title) {}
+  const char* name() const override { return id_; }
   uint32_t refreshMs() const override { return 1000; }  // status bar / battery
   void enter() override {
-    mouse::setActive(true);
+    mouse::setActive(true, mode_);
     chords_ = mouse::chordCount();
   }
   bool changed() override {
@@ -158,7 +163,7 @@ class MouseScreen : public Screen {
   }
   void draw() override {
     clear();
-    statusBar("マウス");
+    statusBar(title_);
     auto& g = c();
     // input pad
     const int cx = 56, cy = BODY_Y + BODY_H / 2, r = 40;
@@ -171,7 +176,7 @@ class MouseScreen : public Screen {
       g.fillCircle(cx + (int)(mouse::vx() * (r - 8)), cy + (int)(mouse::vy() * (r - 8)), 7,
                    b ? color::OK : scroll ? color::WARN : color::ACCENT);
     } else {
-      icon(Icon::Mouse, cx - 7, cy - 7, color::SUB);
+      icon(mode_ == mouse::Mode::Stick ? Icon::Hat : Icon::Mouse, cx - 7, cy - 7, color::SUB);
     }
 
     const int x = 108, w = 124;
@@ -179,12 +184,13 @@ class MouseScreen : public Screen {
     BleLabel bl = bleLabel();
     kv(x, y, w, "接続", bl.text, bl.col);
     y += 16;
-    kv(x, y, w, "入力", mouse::sourceName(mouse::source()),
-       mouse::source() == mouse::Source::None ? color::SUB : color::TEXT);
+    const bool none = mouse::source() == mouse::Source::None;
+    kv(x, y, w, "入力", none ? (mode_ == mouse::Mode::Stick ? "HATなし" : "準備中") : mouse::sourceName(mouse::source()),
+       none ? color::WARN : color::TEXT);
     y += 16;
     char v[16];
-    snprintf(v, sizeof(v), "%u / 5", settings::get().mouseSpeed + 1);
-    kv(x, y, w, "速度", v);
+    snprintf(v, sizeof(v), "%u / 5", (mode_ == mouse::Mode::Stick ? settings::get().stickSpeed : settings::get().mouseSpeed) + 1);
+    kv(x, y, w, "感度", v);
     y += 16;
     const char* st = scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
     kv(x, y, w, "操作", st, (b || scroll) ? color::OK : color::SUB);
@@ -192,21 +198,27 @@ class MouseScreen : public Screen {
     fontSmall();
     g.setTextDatum(textdatum_t::middle_left);
     g.setTextColor(color::SUB);
-    if (mouse::source() == mouse::Source::None) g.drawString("HAT未検出・傾きオフ", x, y);
+    if (none && mode_ == mouse::Mode::Stick) g.drawString("Mini JoyCを付けてください", x, y);
+    else if (mode_ == mouse::Mode::Stick && blehid::ready())
+      g.drawString(mouse::scrollLatched() ? "押し込みで移動に戻る" : "押し込みでスクロール", x, y);
     else if (!blehid::ready() && blehid::state() != blehid::State::Off) g.drawString("PCからペアリング", x, y);
-    else g.drawString("A+B同時押しで中心合わせ", x, y);
+    else g.drawString("A+Bで中心合わせ", x, y);
     hints("A", "左", "B", "右", "C", "戻る");
   }
 
  private:
   uint32_t sig_ = 0xFFFFFFFF;
   uint32_t chords_ = 0;
+  mouse::Mode mode_;
+  const char* id_;
+  const char* title_;
 };
 
-// 3D attitude: a model of the body turned exactly as the body is turned,
-// relative to "front" (taken on entry and with A), with rotation-gizmo rings
-// for its three axes. The same pose streams to the PC viewer
-// (tools/gizmo3d.html) while "orient on" is active.
+// 3D attitude: a model of the body in the same attitude as the body, seen by a
+// viewer standing in front of it (tilt follows gravity; the heading is taken
+// on entry and with A), with rotation-gizmo rings for its three axes. The same
+// pose goes to the PC viewer (tools/gizmo3d.html) over BLE, or USB serial
+// while "orient on" is active.
 const uint32_t kAxisCol[3] = {0xFF5A5A, 0x3DDC97, 0x4DA3FF};  // X red, Y green, Z blue
 
 class OrientScreen : public Screen {
@@ -222,7 +234,7 @@ class OrientScreen : public Screen {
   }
   void onKey(Key k) override {
     switch (k) {
-      case Key::A: motion::zero(); app::toast("正面を合わせました"); break;
+      case Key::A: motion::zero(); app::toast("向きを合わせました"); break;
       case Key::B: rings_ = !rings_; break;
       case Key::C: app::pop(); break;
       default: break;
@@ -248,24 +260,24 @@ class OrientScreen : public Screen {
     if (rings_) drawRings(true);
 
     // readout
-    float rx, ry, rz;
-    motion::euler(rx, ry, rz);
+    float ang[3];
+    motion::euler(ang[0], ang[1], ang[2]);
     char v[16];
     const int x = 150, w = 84;
     int y = BODY_Y + 10;
-    const float rot[3] = {rx, ry, rz};
-    const char* keys[3] = {"X", "Y", "Z"};
-    const uint32_t cols[3] = {kAxisCol[0], kAxisCol[1], kAxisCol[2]};
+    const char* keys[3] = {"向き", "傾き", "ひねり"};
     for (int i = 0; i < 3; ++i, y += 16) {
-      snprintf(v, sizeof(v), "%+d°", (int)lroundf(rot[i]));
-      kv(x, y, w, keys[i], v, cols[i]);
+      snprintf(v, sizeof(v), "%+d°", (int)lroundf(ang[i]));
+      kv(x, y, w, keys[i], v);
     }
     kv(x, y, w, "補正", motion::biasLearned() ? "済" : "静止待ち",
        motion::biasLearned() ? color::OK : color::WARN);
     y += 16;
-    kv(x, y, w, "PC", motion::streaming() ? "送信中" : "-",
-       motion::streaming() ? color::OK : color::SUB);
-    hints("A", "正面", "B", rings_ ? "軸を隠す" : "軸を表示", "C", "戻る");
+    // BLE sends all the time while this screen is open (like the mouse).
+    const bool ble = motion::sendingBle();
+    const bool pc = ble || motion::streaming();
+    kv(x, y, w, "PC", pc ? (ble ? "送信中" : "USB") : "未接続", pc ? color::OK : color::SUB);
+    hints("A", "向き合わせ", "B", rings_ ? "軸を隠す" : "軸を表示", "C", "戻る");
   }
 
  private:
@@ -288,12 +300,12 @@ class OrientScreen : public Screen {
     return {m_[0] * p.x + m_[1] * p.y + m_[2] * p.z, m_[3] * p.x + m_[4] * p.y + m_[5] * p.z,
             m_[6] * p.x + m_[7] * p.y + m_[8] * p.z};
   }
-  // Front frame -> screen. Upright UI: screen right = -Y, up = +X, toward the
-  // viewer = +Z. Flipped UI = turned 180 degrees in the screen plane.
+  // View frame (x right, y up, z toward the viewer) -> screen (right, down,
+  // out), seen from slightly above so a body lying flat still shows its face.
+  static constexpr float TILT_C = 0.8660f, TILT_S = 0.5000f;  // 30 degrees
   static V3 toScreen(const V3& d) {
-    V3 s{-d.y, -d.x, d.z};  // right, down, out
-    if (settings::get().flip) { s.x = -s.x; s.y = -s.y; }
-    return s;
+    float yy = d.y * TILT_C - d.z * TILT_S, zz = d.y * TILT_S + d.z * TILT_C;
+    return {d.x, -yy, zz};
   }
   void project(const V3& local, int& sx, int& sy, float* depth = nullptr) const {
     V3 s = toScreen(rot(local));
@@ -337,14 +349,14 @@ class OrientScreen : public Screen {
       for (int i = 0; i < 4; ++i) p[i] = {f.c[i][0] * HX, f.c[i][1] * HY, f.c[i][2] * HZ};
       quad(p, shade(color::ACCENT, lit));
       if (f.n.z > 0) {
-        // Front face: the display (status-bar stripe on its top edge, +X) and
-        // button A at the +Y end.
+        // Front face: the display toward the +Y end (status-bar stripe on its
+        // top edge, +X) and button A toward the -Y (USB) end.
         const float z = HZ;
-        V3 scr[4] = {{-7, -21, z}, {7, -21, z}, {7, 5, z}, {-7, 5, z}};
+        V3 scr[4] = {{-7, -5, z}, {7, -5, z}, {7, 21, z}, {-7, 21, z}};
         quad(scr, shade(0x18202A, lit + 0.2f));
-        V3 bar[4] = {{5, -21, z}, {7, -21, z}, {7, 5, z}, {5, 5, z}};
+        V3 bar[4] = {{5, -5, z}, {7, -5, z}, {7, 21, z}, {5, 21, z}};
         quad(bar, shade(color::ACCENT, lit));
-        V3 btn[4] = {{-5, 11, z}, {5, 11, z}, {5, 19, z}, {-5, 19, z}};
+        V3 btn[4] = {{-5, -19, z}, {5, -19, z}, {5, -11, z}, {-5, -11, z}};
         quad(btn, shade(0xC9CED6, lit));
       }
     }
@@ -386,6 +398,9 @@ struct MenuItem {
 };
 
 class ListScreen : public Screen {
+ public:
+  uint8_t navMode() const override { return nav::LIST; }
+
  protected:
   int sel_ = 0;
   int first_ = 0;
@@ -693,16 +708,15 @@ class SettingsScreen : public ListScreen {
           case 4: s.flip ^= 1; ui::applyRotation(s.flip); break;
           case 5: s.beep ^= 1; break;
           case 6: s.ble ^= 1; applyBle(true); break;
-          case 7: s.mouseSpeed = (s.mouseSpeed + 1) % (sizeof(settings::kMouseSpeeds) / sizeof(settings::kMouseSpeeds[0])); break;
-          case 8: s.tilt ^= 1; break;
-          case 9:
-          case 10: return;  // destructive rows need a long press
+          case 7: s.menuTilt ^= 1; break;
+          case 8:
+          case 9: return;  // destructive rows need a long press
         }
         settings::markDirty();
         app::invalidate();
         break;
       case Key::ALong:
-        if (sel_ == 9) {
+        if (sel_ == 8) {
           if (diag::safeMode() || blehid::state() == blehid::State::Off) {
             app::toast("Bluetoothがオフです");
           } else {
@@ -710,7 +724,7 @@ class SettingsScreen : public ListScreen {
             app::toast("ペアリングを解除しました");
           }
         }
-        if (sel_ == 10) {
+        if (sel_ == 9) {
           settings::resetToDefaults();
           ui::applyRotation(settings::get().flip);
           power::applyBrightness();
@@ -737,23 +751,22 @@ class SettingsScreen : public ListScreen {
     snprintf(v[4], 16, "%s", s.flip ? "反転" : "標準");
     snprintf(v[5], 16, "%s", s.beep ? "オン" : "オフ");
     snprintf(v[6], 16, "%s", s.ble ? "オン" : "オフ");
-    snprintf(v[7], 16, "%u / 5", s.mouseSpeed + 1);
-    snprintf(v[8], 16, "%s", s.tilt ? "オン" : "オフ");
-    snprintf(v[9], 16, "%d台", blehid::bondCount());
-    snprintf(v[10], 16, "A長押し");
+    snprintf(v[7], 16, "%s", s.menuTilt ? "オン" : "オフ");
+    snprintf(v[8], 16, "%d台", blehid::bondCount());
+    snprintf(v[9], 16, "A長押し");
     const char* labels[N] = {"明るさ", "減光まで", "画面オフまで", "自動電源オフ", "画面の向き", "操作音",
-                             "Bluetooth", "マウス速度", "傾き操作", "ペアリング解除", "初期値に戻す"};
+                             "Bluetooth", "振ってメニュー", "ペアリング解除", "初期値に戻す"};
     for (int i = 0; i < ROWS && first_ + i < N; ++i) {
       int idx = first_ + i;
       listRow(BODY_Y + 1 + i * ROW_H, ROW_H, idx == sel_, labels[idx], v[idx]);
     }
     scrollBar(first_, ROWS, N);
-    if (sel_ >= 9) hints("B", "次へ", "A", "長押しで実行", "C", "保存");
+    if (sel_ >= 8) hints("B", "次へ", "A", "長押しで実行", "C", "保存");
     else hints("B", "次へ", "A", "変更", "C", "保存");
   }
 
  private:
-  static constexpr int N = 11;
+  static constexpr int N = 10;
   static void secOrNever(char* out, uint16_t v, const char* unit) {
     if (!v) snprintf(out, 16, "しない");
     else snprintf(out, 16, "%u%s", v, unit);
@@ -799,8 +812,71 @@ class PowerScreen : public Screen {
   }
 };
 
+// Mouse settings: sensitivity and direction for each mouse app. A changes the
+// selected row; the pointer engine reads the values live, C saves.
+class MouseSettingsScreen : public ListScreen {
+ public:
+  const char* name() const override { return "mouse-settings"; }
+  int count() const override { return N; }
+  void onKey(Key k) override {
+    Settings& s = settings::get();
+    constexpr uint8_t NS = sizeof(settings::kMouseSpeeds) / sizeof(settings::kMouseSpeeds[0]);
+    switch (k) {
+      case Key::B: move(1); break;
+      case Key::BLong: move(-1); break;
+      case Key::A:
+        switch (sel_) {
+          case 0: s.mouseSpeed = (s.mouseSpeed + 1) % NS; break;
+          case 1: s.gyroUp = (s.gyroUp + 1) % 4; break;
+          case 2: s.gyroInvX ^= 1; break;
+          case 3: s.gyroInvY ^= 1; break;
+          case 4: s.stickSpeed = (s.stickSpeed + 1) % NS; break;
+          case 5: s.stickUp = (s.stickUp + 1) % 4; break;
+          case 6: s.stickInvX ^= 1; break;
+          case 7: s.stickInvY ^= 1; break;
+        }
+        settings::markDirty();
+        app::invalidate();
+        break;
+      case Key::C:
+        if (settings::saveIfDirty()) app::toast("保存しました");
+        app::pop();
+        break;
+      default: break;
+    }
+  }
+  void draw() override {
+    clear();
+    statusBar("マウス設定");
+    const Settings& s = settings::get();
+    char v[N][16];
+    static const char* const kUp[4] = {"画面上", "画面右", "画面下", "画面左"};
+    snprintf(v[0], 16, "%u / 5", s.mouseSpeed + 1);
+    snprintf(v[1], 16, "%s", kUp[s.gyroUp & 3]);
+    snprintf(v[2], 16, "%s", s.gyroInvX ? "反転" : "標準");
+    snprintf(v[3], 16, "%s", s.gyroInvY ? "反転" : "標準");
+    snprintf(v[4], 16, "%u / 5", s.stickSpeed + 1);
+    snprintf(v[5], 16, "%s", kUp[s.stickUp & 3]);
+    snprintf(v[6], 16, "%s", s.stickInvX ? "反転" : "標準");
+    snprintf(v[7], 16, "%s", s.stickInvY ? "反転" : "標準");
+    const char* labels[N] = {"ジャイロ 感度", "ジャイロ 上向き", "ジャイロ 左右", "ジャイロ 上下",
+                             "スティック 感度", "スティック 上向き", "スティック 左右", "スティック 上下"};
+    for (int i = 0; i < ROWS && first_ + i < N; ++i) {
+      int idx = first_ + i;
+      listRow(BODY_Y + 1 + i * ROW_H, ROW_H, idx == sel_, labels[idx], v[idx]);
+    }
+    scrollBar(first_, ROWS, N);
+    hints("B", "次へ", "A", "変更", "C", "保存");
+  }
+
+ private:
+  static constexpr int N = 8;
+};
+
 HomeScreen g_home;
-MouseScreen g_mouse;
+MouseSettingsScreen g_mouseSettings;
+MouseScreen g_mouseGyro(mouse::Mode::Gyro, "mouse", "マウス-ジャイロ");
+MouseScreen g_mouseStick(mouse::Mode::Stick, "mouse-stick", "マウス-スティック");
 SensorScreen g_sensor;
 OrientScreen g_orient;
 BatteryScreen g_battery;
@@ -810,7 +886,9 @@ SettingsScreen g_settings;
 PowerScreen g_power;
 
 const MenuItem kMenu[] = {
-    {"マウス", Icon::Mouse, &g_mouse},
+    {"マウス-ジャイロ", Icon::Mouse, &g_mouseGyro},
+    {"マウス-スティック", Icon::Hat, &g_mouseStick},
+    {"マウス設定", Icon::Settings, &g_mouseSettings},
     {"3D 姿勢", Icon::Cube, &g_orient},
     {"センサー", Icon::Sensor, &g_sensor},
     {"バッテリー", Icon::Battery, &g_battery},
@@ -821,7 +899,11 @@ const MenuItem kMenu[] = {
 };
 MenuScreen g_menu(kMenu, sizeof(kMenu) / sizeof(kMenu[0]));
 Screen* menuScreen() { return &g_menu; }
-Screen* mouseScreen() { return &g_mouse; }
+// Home B: the stick mouse when the joystick HAT answers, else the tilt mouse.
+Screen* mouseScreen() {
+  if (joystick::type() == joystick::Type::None) joystick::detect();
+  return joystick::type() != joystick::Type::None ? (Screen*)&g_mouseStick : (Screen*)&g_mouseGyro;
+}
 
 // ---------------------------------------------------------------------------
 // Stack / scheduler state
@@ -895,7 +977,25 @@ void tick(uint32_t now) {
     toast("電池残量が少なくなっています", 3000);
   }
 
-  if (power::screen() == power::Screen::Off) return;  // nothing visible
+  if (power::screen() == power::Screen::Off) {  // nothing visible
+    nav::reset();
+    return;
+  }
+
+  // Stick / flick navigation (lists; stick press on the home screen).
+  if (top()->navMode() != nav::NONE) {
+    Key k = nav::poll(now, (nav::Mode)top()->navMode());
+    // Counts as a button press for dimming: without noteActivity() the screen
+    // lit up for one tick and the idle timer dimmed it again (a flash).
+    if (k != Key::None) input::noteActivity();
+    if (k != Key::None && !power::onActivity()) {
+      beep();
+      top()->onKey(k);
+      s_dirty = true;
+    }
+  } else {
+    nav::reset();
+  }
 
   bool toastActive = s_toast[0] && (int32_t)(s_toastUntil - now) > 0;
   if (s_toast[0] && !toastActive) {

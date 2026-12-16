@@ -35,9 +35,11 @@ constexpr uint8_t BASE_SKIP = 4;
 constexpr uint8_t BASE_SAMPLES = 16;
 
 bool s_active = false;
+Mode s_mode = Mode::Gyro;
 bool s_armed = false;          // false until every button is released after entry
 Source s_src = Source::None;
 float s_vx = 0, s_vy = 0;
+float s_tvx = 0, s_tvy = 0;   // last tilt vector before the direction setting
 float s_accX = 0, s_accY = 0, s_accW = 0, s_accP = 0;
 float s_tiltX0 = 0, s_tiltY0 = 0;
 uint8_t s_btn = 0, s_sentBtn = 0;
@@ -45,6 +47,8 @@ bool s_bDown = false, s_bScrolled = false;
 uint32_t s_bSince = 0;
 uint8_t s_rightPulse = 0;      // ticks left to hold a tap-generated right click
 bool s_scroll = false;
+bool s_scrollLatch = false;    // HAT press toggles: the stick scrolls
+bool s_stickBtnWas = false;
 uint32_t s_last = 0, s_lastSend = 0, s_lastDetect = 0;
 
 bool s_baseReady = false;
@@ -111,6 +115,7 @@ bool restUpdate(uint32_t now, float x, float y, float gyro, float& mx, float& my
 
 void clearMotion() {
   s_vx = s_vy = 0;
+  s_tvx = s_tvy = 0;
   s_accX = s_accY = s_accW = s_accP = 0;
 }
 
@@ -126,16 +131,20 @@ int8_t take(float& acc) {
 
 }  // namespace
 
-void setActive(bool on) {
-  if (on == s_active) return;
+void setActive(bool on, Mode m) {
+  if (on == s_active && (!on || m == s_mode)) return;
+  if (on && s_active) setActive(false);
   s_active = on;
+  if (on) s_mode = m;
   clearMotion();
   s_rightPulse = s_leftPulse = 0;
   s_bDown = s_bScrolled = s_scroll = false;
+  s_scrollLatch = s_stickBtnWas = false;
   s_aDown = s_aPending = s_leftOn = s_chord = false;
   if (on) {
     s_armed = false;
-    if (joystick::type() == joystick::Type::None) joystick::detect();
+    s_src = Source::None;
+    if (s_mode == Mode::Stick && joystick::type() == joystick::Type::None) joystick::detect();
     recenter();
     s_last = s_lastDetect = millis();
   } else {
@@ -143,13 +152,14 @@ void setActive(bool on) {
     if (s_sentBtn) blehid::sendMouse(0, 0, 0);
     s_btn = s_sentBtn = 0;
   }
-  diag::logf("mouse: %s", on ? "on" : "off");
+  diag::logf("mouse: %s%s", on ? "on" : "off", on ? (s_mode == Mode::Stick ? " (stick)" : " (gyro)") : "");
 }
 
 bool active() { return s_active; }
+Mode mode() { return s_mode; }
 
 void recenter() {
-  if (joystick::type() != joystick::Type::None) {
+  if (s_mode == Mode::Stick && joystick::type() != joystick::Type::None) {
     joystick::State st;
     if (joystick::read(st)) joystick::captureCenter();
   }
@@ -170,15 +180,22 @@ void tick(uint32_t now) {
   // ---- input source ----------------------------------------------------
   bool stickBtn = false;
   float x = 0, y = 0;
-  if (joystick::type() != joystick::Type::None) {
-    joystick::State st;
-    s_src = Source::Joystick;
-    if (joystick::read(st)) {
-      x = st.x;
-      y = -st.y;  // HAT: +y is up; HID: +y is down
-      stickBtn = st.pressed;
+  if (s_mode == Mode::Stick) {
+    if (joystick::type() != joystick::Type::None) {
+      joystick::State st;
+      s_src = Source::Joystick;
+      if (joystick::read(st)) {
+        joystick::screenXY(st, x, y);  // screen axes; HID +y is down too
+        stickBtn = st.pressed;
+      }
+    } else {
+      s_src = Source::None;
+      if (now - s_lastDetect >= REDETECT_MS) {
+        s_lastDetect = now;
+        if (joystick::detect() != joystick::Type::None) recenter();
+      }
     }
-  } else if (settings::get().tilt) {
+  } else {
     s_src = Source::Tilt;
     float tx, ty, gyro = 0;
     bool fresh = readTiltRaw(tx, ty, &gyro);
@@ -206,18 +223,28 @@ void tick(uint32_t now) {
     if (s_baseReady) {
       // Between fresh samples keep the last vector instead of dropping to 0.
       if (fresh) {
-        s_vx = shape(tx - s_tiltX0, TILT_DEAD_G, TILT_FULL_G);
-        s_vy = shape(ty - s_tiltY0, TILT_DEAD_G, TILT_FULL_G);
+        s_tvx = shape(tx - s_tiltX0, TILT_DEAD_G, TILT_FULL_G);
+        s_tvy = shape(ty - s_tiltY0, TILT_DEAD_G, TILT_FULL_G);
       }
-      x = s_vx;
-      y = s_vy;
+      x = s_tvx;
+      y = s_tvy;
     }
-  } else {
-    s_src = Source::None;
   }
-  if (s_src != Source::Joystick && now - s_lastDetect >= REDETECT_MS) {
-    s_lastDetect = now;
-    if (joystick::detect() != joystick::Type::None) recenter();
+  // Per-app direction setting (applies to the pointer and to scrolling).
+  // First the "up" side: pushing / tilting toward that screen side moves the
+  // pointer up (x right, y down, in screen axes). Then the reversals.
+  {
+    const Settings& cfg = settings::get();
+    const bool stick = s_mode == Mode::Stick;
+    const float ix = x, iy = y;
+    switch (stick ? cfg.stickUp : cfg.gyroUp) {
+      case 1: x = iy;  y = -ix; break;  // up = screen right
+      case 2: x = -ix; y = -iy; break;  // up = screen bottom
+      case 3: x = -iy; y = ix;  break;  // up = screen left
+      default: break;                   // up = screen top
+    }
+    if (stick ? cfg.stickInvX : cfg.gyroInvX) x = -x;
+    if (stick ? cfg.stickInvY : cfg.gyroInvY) y = -y;
   }
   float m = sqrtf(x * x + y * y);
   if (m > 1) { x /= m; y /= m; m = 1; }
@@ -229,6 +256,7 @@ void tick(uint32_t now) {
   const bool bDown = M5.BtnB.isPressed() || s_testB;
   if (!s_armed) {
     if (aDown || bDown || stickBtn) { clearMotion(); return; }
+    s_stickBtnWas = false;
     s_armed = true;
   }
   const bool aPressed = aDown && !s_aDown;
@@ -256,8 +284,9 @@ void tick(uint32_t now) {
   if (s_chord) {
     s_bDown = bDown;
     if (!aDown && !bDown) s_chord = false;
-    s_btn = stickBtn ? 0x01 : 0;
+    s_btn = 0;
     s_scroll = false;
+    s_stickBtnWas = stickBtn;  // a press during the chord does not toggle
     clearMotion();
     m = 0;
   } else {
@@ -280,10 +309,17 @@ void tick(uint32_t now) {
       s_rightPulse = 2;  // tap: press now, release on a later report
     }
     s_bDown = bDown;
-    s_scroll = bDown && s_bScrolled;
+    // HAT press: scroll mode on / off (on the press, once per press).
+    if (stickBtn && !s_stickBtnWas) {
+      s_scrollLatch = !s_scrollLatch;
+      s_accX = s_accY = s_accW = s_accP = 0;
+      diag::logf("mouse: scroll mode %s", s_scrollLatch ? "on" : "off");
+    }
+    s_stickBtnWas = stickBtn;
+    s_scroll = (bDown && s_bScrolled) || s_scrollLatch;
 
     uint8_t btn = 0;
-    if (s_leftOn || stickBtn) btn |= 0x01;
+    if (s_leftOn) btn |= 0x01;
     if (s_leftPulse) { btn |= 0x01; s_leftPulse--; }
     if (s_rightPulse) { btn |= 0x02; s_rightPulse--; }
     s_btn = btn;
@@ -296,7 +332,7 @@ void tick(uint32_t now) {
     s_accW += -y * m * SCROLL_MAX * dt;  // stick up / tilt away = scroll up
     s_accP += x * m * SCROLL_MAX * dt;
   } else if (m > 0) {
-    const float speed = settings::mouseSpeedPxPerS();
+    const float speed = settings::mouseSpeedPxPerS(s_mode == Mode::Stick);
     s_accX += x * m * speed * dt;
     s_accY += y * m * speed * dt;
   }
@@ -349,6 +385,7 @@ float vx() { return s_vx; }
 float vy() { return s_vy; }
 uint8_t buttons() { return s_btn; }
 bool scrolling() { return s_scroll; }
+bool scrollLatched() { return s_scrollLatch; }
 uint32_t autoZeros() { return s_autoZeros; }
 uint32_t chordCount() { return s_chords; }
 void testHold(bool a, bool b) {

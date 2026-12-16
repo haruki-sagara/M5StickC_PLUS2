@@ -1,6 +1,8 @@
 #include "blehid.h"
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
+#include <Preferences.h>
+#include "nimble/nimble/host/services/gatt/include/services/gatt/ble_svc_gatt.h"
 #include "../sys/diag.h"
 #include "../sys/power.h"
 
@@ -8,6 +10,12 @@ namespace blehid {
 namespace {
 
 constexpr uint8_t REPORT_ID = 1;
+constexpr uint8_t ORIENT_ID = 2;
+constexpr uint8_t ORIENT_LEN = 9;  // flags, then int16 w, x, y, z
+// Bump whenever the GATT table or the report map changes. A bonded host keeps
+// its cached copy (Windows does), so on the first secure link after a change
+// the device sends "Service Changed" and the host reads everything again.
+constexpr uint8_t GATT_LAYOUT = 3;  // 1 = 0.2-0.3 mouse only, 2 = + vendor link (dev), 3 = + game pad
 
 // Mouse: 5 buttons, X, Y, wheel (int8), horizontal pan (AC Pan, int8).
 const uint8_t kReportMap[] = {
@@ -46,11 +54,41 @@ const uint8_t kReportMap[] = {
     0x81, 0x06,        //     Input (Data, Var, Rel)
     0xC0,              //   End Collection
     0xC0,              // End Collection
+    // Attitude for the PC viewer, as a game pad: browsers read game pads
+    // through the Gamepad API with no device picker and no permission, so a
+    // page that is open simply starts moving when the 3D app starts sending.
+    // Axes X, Y, Z, Rx = quaternion w, x, y, z (Q15); buttons 1-8 = flags.
+    0x05, 0x01,        // Usage Page (Generic Desktop)
+    0x09, 0x05,        // Usage (Game Pad)
+    0xA1, 0x01,        // Collection (Application)
+    0x85, ORIENT_ID,   //   Report ID
+    0x05, 0x09,        //   Usage Page (Buttons)
+    0x19, 0x01,        //   Usage Minimum (1)
+    0x29, 0x08,        //   Usage Maximum (8)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x25, 0x01,        //   Logical Maximum (1)
+    0x75, 0x01,        //   Report Size (1)
+    0x95, 0x08,        //   Report Count (8)
+    0x81, 0x02,        //   Input (Data, Var, Abs)
+    0x05, 0x01,        //   Usage Page (Generic Desktop)
+    0x09, 0x30,        //   Usage (X)
+    0x09, 0x31,        //   Usage (Y)
+    0x09, 0x32,        //   Usage (Z)
+    0x09, 0x33,        //   Usage (Rx)
+    0x16, 0x01, 0x80,  //   Logical Minimum (-32767)
+    0x26, 0xFF, 0x7F,  //   Logical Maximum (32767)
+    0x75, 0x10,        //   Report Size (16)
+    0x95, 0x04,        //   Report Count (4)
+    0x81, 0x02,        //   Input (Data, Var, Abs)
+    0xC0,              // End Collection
 };
 
 NimBLEServer* s_server = nullptr;
 NimBLEHIDDevice* s_hid = nullptr;
 NimBLECharacteristic* s_input = nullptr;
+NimBLECharacteristic* s_orientIn = nullptr;
+uint32_t s_orientSent = 0;
+bool s_layoutChecked = false;
 
 // Written from the NimBLE host task, read from the loop task.
 volatile bool s_enabled = false;
@@ -140,6 +178,7 @@ bool begin(const char* name) {
   s_hid->setReportMap(const_cast<uint8_t*>(kReportMap), sizeof(kReportMap));
   s_input = s_hid->getInputReport(REPORT_ID);
   s_input->setCallbacks(&s_inputCb);
+  s_orientIn = s_hid->getInputReport(ORIENT_ID);
   s_hid->setBatteryLevel((uint8_t)power::batteryPercent());
   s_server->start();
 
@@ -172,7 +211,23 @@ void setEnabled(bool on) {
 void tick(uint32_t now) {
   if (!s_server) return;
   if (s_logConnect) { s_logConnect = false; diag::logf("ble: connected %s", s_peer); }
-  if (s_logAuth) { s_logAuth = false; diag::logf("ble: security %s", s_encrypted ? "encrypted" : "FAILED"); }
+  if (s_logAuth) {
+    s_logAuth = false;
+    diag::logf("ble: security %s", s_encrypted ? "encrypted" : "FAILED");
+    if (s_encrypted && !s_layoutChecked) {
+      s_layoutChecked = true;
+      Preferences p;
+      if (p.begin("blehid", false)) {
+        uint8_t was = p.getUChar("layout", 1);
+        if (was != GATT_LAYOUT) {
+          refreshHost();
+          p.putUChar("layout", GATT_LAYOUT);
+          diag::logf("ble: GATT layout %u -> %u, host told to re-read", was, GATT_LAYOUT);
+        }
+        p.end();
+      }
+    }
+  }
   if (s_logDisconnect) { s_logDisconnect = false; diag::logf("ble: disconnected (reason 0x%02X)", s_lastReason); }
 
   // Keep advertising alive while enabled and unconnected (also covers the
@@ -220,6 +275,28 @@ bool sendMouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan) 
   if (ok) s_sent++;
   else s_failed++;
   return ok;
+}
+
+bool sendOrient(const int16_t q[4], uint8_t flags) {
+  if (!ready() || !s_orientIn) return false;
+  uint8_t r[ORIENT_LEN];
+  r[0] = flags;
+  for (int i = 0; i < 4; ++i) {
+    int16_t v = q[i] < -32767 ? -32767 : q[i];  // stay inside the logical range
+    r[1 + i * 2] = (uint8_t)(v & 0xFF);
+    r[2 + i * 2] = (uint8_t)((uint16_t)v >> 8);
+  }
+  s_orientIn->setValue(r, sizeof(r));
+  bool ok = s_orientIn->notify();
+  if (ok) s_orientSent++;
+  return ok;
+}
+
+uint32_t orientSent() { return s_orientSent; }
+
+void refreshHost() {
+  if (!s_server) return;
+  ble_svc_gatt_changed(0x0001, 0xFFFF);  // indicated to bonded, subscribed peers
 }
 
 int bondCount() { return s_server ? NimBLEDevice::getNumBonds() : 0; }

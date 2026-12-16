@@ -1,7 +1,8 @@
 #pragma once
 #include <Arduino.h>
 
-// Joystick HAT abstraction (preparation; NOT yet verified on hardware).
+// Joystick HAT abstraction. Mini JoyC verified on hardware (0.5.0);
+// the Joystick HAT (0x38) path is still untested.
 // Supported by register maps from M5Stack docs/libraries:
 //   - Hat Mini JoyC (U156)  I2C 0x54 on G0/G26
 //   - Hat Joystick  (U073)  I2C 0x38 on G0/G26
@@ -22,5 +23,8 @@ const char* typeName(Type t);
 bool read(State& out);  // call at most ~100 Hz
 void setDeadZone(float dz);  // 0..0.5, default 0.08
 void captureCenter();        // treat the current raw position as center
+// The stick in screen axes (x right, y down), as seen with the UI readable;
+// follows the flip setting.
+void screenXY(const State& s, float& x, float& y);
 
 }  // namespace joystick
