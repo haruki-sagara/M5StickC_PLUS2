@@ -119,6 +119,29 @@ void clearMotion() {
   s_accX = s_accY = s_accW = s_accP = 0;
 }
 
+// Per-input direction settings, in screen axes (x right, y down): first the
+// "up" side (pushing / tilting toward that side moves the pointer up), then
+// the reversals. Applies to the pointer and to scrolling.
+void orient(float& x, float& y, bool stick) {
+  const Settings& cfg = settings::get();
+  const float ix = x, iy = y;
+  switch (stick ? cfg.stickUp : cfg.gyroUp) {
+    case 1: x = iy;  y = -ix; break;  // up = screen right
+    case 2: x = -ix; y = -iy; break;  // up = screen bottom
+    case 3: x = -iy; y = ix;  break;  // up = screen left
+    default: break;                   // up = screen top
+  }
+  if (stick ? cfg.stickInvX : cfg.gyroInvX) x = -x;
+  if (stick ? cfg.stickInvY : cfg.gyroInvY) y = -y;
+}
+
+// Scales (x, y) down to length 1 if longer; returns the resulting length.
+float clampUnit(float& x, float& y) {
+  float m = sqrtf(x * x + y * y);
+  if (m > 1) { x /= m; y /= m; m = 1; }
+  return m;
+}
+
 // Emits the integer part of an accumulator, keeping the remainder.
 int8_t take(float& acc) {
   float v = acc;
@@ -144,7 +167,7 @@ void setActive(bool on, Mode m) {
   if (on) {
     s_armed = false;
     s_src = Source::None;
-    if (s_mode == Mode::Stick && joystick::type() == joystick::Type::None) joystick::detect();
+    if (s_mode != Mode::Gyro && joystick::type() == joystick::Type::None) joystick::detect();
     recenter();
     s_last = s_lastDetect = millis();
   } else {
@@ -152,14 +175,14 @@ void setActive(bool on, Mode m) {
     if (s_sentBtn) blehid::sendMouse(0, 0, 0);
     s_btn = s_sentBtn = 0;
   }
-  diag::logf("mouse: %s%s", on ? "on" : "off", on ? (s_mode == Mode::Stick ? " (stick)" : " (gyro)") : "");
+  diag::logf("mouse: %s%s", on ? "on" : "off", on ? (s_mode == Mode::Stick ? " (stick)" : s_mode == Mode::Mix ? " (mix)" : " (gyro)") : "");
 }
 
 bool active() { return s_active; }
 Mode mode() { return s_mode; }
 
 void recenter() {
-  if (s_mode == Mode::Stick && joystick::type() != joystick::Type::None) {
+  if (s_mode != Mode::Gyro && joystick::type() != joystick::Type::None) {
     joystick::State st;
     if (joystick::read(st)) joystick::captureCenter();
   }
@@ -177,26 +200,26 @@ void tick(uint32_t now) {
   if (dtMs > 50) dtMs = 50;  // after a stall, do not jump
   const float dt = dtMs / 1000.0f;
 
-  // ---- input source ----------------------------------------------------
-  bool stickBtn = false;
-  float x = 0, y = 0;
-  if (s_mode == Mode::Stick) {
+  // ---- input sources ---------------------------------------------------
+  const bool useStick = s_mode != Mode::Gyro;
+  const bool useTilt = s_mode != Mode::Stick;
+  bool stickBtn = false, haveStick = false, haveTilt = false;
+  float sx = 0, sy = 0, gx = 0, gy = 0;
+  if (useStick) {
     if (joystick::type() != joystick::Type::None) {
+      haveStick = true;
       joystick::State st;
-      s_src = Source::Joystick;
       if (joystick::read(st)) {
-        joystick::screenXY(st, x, y);  // screen axes; HID +y is down too
+        joystick::screenXY(st, sx, sy);  // screen axes; HID +y is down too
         stickBtn = st.pressed;
       }
-    } else {
-      s_src = Source::None;
-      if (now - s_lastDetect >= REDETECT_MS) {
-        s_lastDetect = now;
-        if (joystick::detect() != joystick::Type::None) recenter();
-      }
+    } else if (now - s_lastDetect >= REDETECT_MS) {
+      s_lastDetect = now;
+      if (joystick::detect() != joystick::Type::None) recenter();
     }
-  } else {
-    s_src = Source::Tilt;
+  }
+  if (useTilt) {
+    haveTilt = true;
     float tx, ty, gyro = 0;
     bool fresh = readTiltRaw(tx, ty, &gyro);
     if (fresh && !s_baseReady) {
@@ -226,28 +249,21 @@ void tick(uint32_t now) {
         s_tvx = shape(tx - s_tiltX0, TILT_DEAD_G, TILT_FULL_G);
         s_tvy = shape(ty - s_tiltY0, TILT_DEAD_G, TILT_FULL_G);
       }
-      x = s_tvx;
-      y = s_tvy;
+      gx = s_tvx;
+      gy = s_tvy;
     }
   }
-  // Per-app direction setting (applies to the pointer and to scrolling).
-  // First the "up" side: pushing / tilting toward that screen side moves the
-  // pointer up (x right, y down, in screen axes). Then the reversals.
-  {
-    const Settings& cfg = settings::get();
-    const bool stick = s_mode == Mode::Stick;
-    const float ix = x, iy = y;
-    switch (stick ? cfg.stickUp : cfg.gyroUp) {
-      case 1: x = iy;  y = -ix; break;  // up = screen right
-      case 2: x = -ix; y = -iy; break;  // up = screen bottom
-      case 3: x = -iy; y = ix;  break;  // up = screen left
-      default: break;                   // up = screen top
-    }
-    if (stick ? cfg.stickInvX : cfg.gyroInvX) x = -x;
-    if (stick ? cfg.stickInvY : cfg.gyroInvY) y = -y;
-  }
-  float m = sqrtf(x * x + y * y);
-  if (m > 1) { x /= m; y /= m; m = 1; }
+  s_src = haveStick && haveTilt ? Source::Both : haveStick ? Source::Joystick : haveTilt ? Source::Tilt : Source::None;
+  orient(sx, sy, true);
+  orient(gx, gy, false);
+  // Each input: squared curve (fine control near the center) and its own speed.
+  const float ms = clampUnit(sx, sy), mg = clampUnit(gx, gy);
+  const float speedS = settings::mouseSpeedPxPerS(true), speedG = settings::mouseSpeedPxPerS(false);
+  float vxPx = sx * ms * speedS + gx * mg * speedG;
+  float vyPx = sy * ms * speedS + gy * mg * speedG;
+  // Combined deflection (shown on screen, used for scrolling), at most 1.
+  float x = sx * ms + gx * mg, y = sy * ms + gy * mg;
+  float m = clampUnit(x, y);
   s_vx = x;
   s_vy = y;
 
@@ -332,9 +348,8 @@ void tick(uint32_t now) {
     s_accW += -y * m * SCROLL_MAX * dt;  // stick up / tilt away = scroll up
     s_accP += x * m * SCROLL_MAX * dt;
   } else if (m > 0) {
-    const float speed = settings::mouseSpeedPxPerS(s_mode == Mode::Stick);
-    s_accX += x * m * speed * dt;
-    s_accY += y * m * speed * dt;
+    s_accX += vxPx * dt;
+    s_accY += vyPx * dt;
   }
 
   if (!blehid::ready()) {
@@ -377,6 +392,7 @@ const char* sourceName(Source s) {
   switch (s) {
     case Source::Joystick: return "HAT";
     case Source::Tilt: return "傾き";
+    case Source::Both: return "傾き+HAT";
     default: return "なし";
   }
 }

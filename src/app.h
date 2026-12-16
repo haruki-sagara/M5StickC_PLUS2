@@ -19,6 +19,10 @@ class Screen {
   // Button-free navigation (nav.h): 0 none, 1 stick press = A, 2 list
   // (stick and flick move through it).
   virtual uint8_t navMode() const { return 0; }
+  // Called when this screen is on top again (the screen above was popped).
+  virtual void resume() {}
+  // true = C-long goes to onKey() instead of jumping home.
+  virtual bool ownsLongC() const { return false; }
 };
 
 namespace app {

@@ -124,18 +124,39 @@ class HomeScreen : public Screen {
   }
 };
 
-// Two mouse apps share this screen and the pointer engine; each uses only its
+bool g_mouseExitReq = false;  // set by a mouse app's settings ("アプリを終了"), acted on in resume()
+
+// Three mouse apps share this screen and the pointer engine; each uses only its
 // own input: body tilt (Gyro) or the joystick HAT (Stick).
 class MouseScreen : public Screen {
  public:
-  MouseScreen(mouse::Mode m, const char* id, const char* title) : mode_(m), id_(id), title_(title) {}
+  MouseScreen(mouse::Mode m, const char* id, const char* title, Screen* settings)
+      : mode_(m), id_(id), title_(title), settings_(settings) {}
   const char* name() const override { return id_; }
   uint32_t refreshMs() const override { return 1000; }  // status bar / battery
+  bool ownsLongC() const override { return true; }      // C held 2 s = exit
   void enter() override {
-    mouse::setActive(true, mode_);
-    chords_ = mouse::chordCount();
+    activate();
+    app::toast("C:設定  C長押し:終了", 2000);
+  }
+  void resume() override {
+    if (g_mouseExitReq) {  // "アプリを終了" in the settings
+      g_mouseExitReq = false;
+      app::pop();
+      return;
+    }
+    activate();
   }
   bool changed() override {
+    if (holdC_) {
+      if (!M5.BtnPWR.isPressed()) {
+        holdC_ = false;  // let go before 2 s: nothing
+      } else if (M5.BtnPWR.pressedFor(EXIT_HOLD_MS)) {
+        holdC_ = false;
+        app::pop();
+        return true;
+      }
+    }
     if (mouse::chordCount() != chords_) {
       chords_ = mouse::chordCount();
       app::toast("中心を合わせました");
@@ -154,12 +175,24 @@ class MouseScreen : public Screen {
     sig_ = sig;
     return true;
   }
-  void leave() override { mouse::setActive(false); }
+  void leave() override {
+    holdC_ = false;
+    mouse::setActive(false);
+  }
   void onKey(Key k) override {
     // A / B are read directly by the pointer engine (press and hold matter).
     // Recenter is the A+B chord, handled by the engine (B-long is ignored:
     // it fired during long scrolls).
-    if (k == Key::C) app::pop();
+    // C: this app's settings (the pointer stops while they are open).
+    // C-long arrives after 0.6 s; the app exits once C has been held 2 s.
+    if (k == Key::C) {
+      mouse::setActive(false);
+      app::push(settings_);
+    }
+    if (k == Key::CLong) {
+      holdC_ = true;
+      app::toast("押し続けると終了します", 1400);
+    }
   }
   void draw() override {
     clear();
@@ -189,7 +222,8 @@ class MouseScreen : public Screen {
        none ? color::WARN : color::TEXT);
     y += 16;
     char v[16];
-    snprintf(v, sizeof(v), "%u / 5", (mode_ == mouse::Mode::Stick ? settings::get().stickSpeed : settings::get().mouseSpeed) + 1);
+    if (mode_ == mouse::Mode::Mix) snprintf(v, sizeof(v), "G%u / S%u", settings::get().mouseSpeed + 1, settings::get().stickSpeed + 1);  // G = gyro, S = stick
+    else snprintf(v, sizeof(v), "%u / 5", (mode_ == mouse::Mode::Stick ? settings::get().stickSpeed : settings::get().mouseSpeed) + 1);
     kv(x, y, w, "感度", v);
     y += 16;
     const char* st = scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
@@ -199,19 +233,27 @@ class MouseScreen : public Screen {
     g.setTextDatum(textdatum_t::middle_left);
     g.setTextColor(color::SUB);
     if (none && mode_ == mouse::Mode::Stick) g.drawString("Mini JoyCを付けてください", x, y);
-    else if (mode_ == mouse::Mode::Stick && blehid::ready())
+    else if (mode_ != mouse::Mode::Gyro && joystick::type() != joystick::Type::None && blehid::ready())
       g.drawString(mouse::scrollLatched() ? "押し込みで移動に戻る" : "押し込みでスクロール", x, y);
     else if (!blehid::ready() && blehid::state() != blehid::State::Off) g.drawString("PCからペアリング", x, y);
     else g.drawString("A+Bで中心合わせ", x, y);
-    hints("A", "左", "B", "右", "C", "戻る");
+    hints("A", "左", "B", "右", "C", "設定");
   }
 
  private:
+  static constexpr uint32_t EXIT_HOLD_MS = 2000;
+  void activate() {
+    mouse::setActive(true, mode_);
+    chords_ = mouse::chordCount();
+    sig_ = 0xFFFFFFFF;
+  }
   uint32_t sig_ = 0xFFFFFFFF;
   uint32_t chords_ = 0;
+  bool holdC_ = false;
   mouse::Mode mode_;
   const char* id_;
   const char* title_;
+  Screen* settings_;
 };
 
 // 3D attitude: a model of the body in the same attitude as the body, seen by a
@@ -812,12 +854,20 @@ class PowerScreen : public Screen {
   }
 };
 
-// Mouse settings: sensitivity and direction for each mouse app. A changes the
-// selected row; the pointer engine reads the values live, C saves.
+// Settings of one mouse app, opened with C from inside it: sensitivity, up
+// side and reversal of each input it uses, and "exit the app" at the bottom.
+// The pointer engine is off while this is open (A / B must not click).
+
 class MouseSettingsScreen : public ListScreen {
  public:
+  explicit MouseSettingsScreen(mouse::Mode m) : mode_(m) {
+    if (m != mouse::Mode::Stick) for (uint8_t r = G_SPEED; r <= G_INVY; ++r) rows_[n_++] = r;
+    if (m != mouse::Mode::Gyro) for (uint8_t r = S_SPEED; r <= S_INVY; ++r) rows_[n_++] = r;
+    rows_[n_++] = EXIT;
+  }
   const char* name() const override { return "mouse-settings"; }
-  int count() const override { return N; }
+  int count() const override { return n_; }
+  void enter() override { sel_ = first_ = 0; }
   void onKey(Key k) override {
     Settings& s = settings::get();
     constexpr uint8_t NS = sizeof(settings::kMouseSpeeds) / sizeof(settings::kMouseSpeeds[0]);
@@ -825,15 +875,20 @@ class MouseSettingsScreen : public ListScreen {
       case Key::B: move(1); break;
       case Key::BLong: move(-1); break;
       case Key::A:
-        switch (sel_) {
-          case 0: s.mouseSpeed = (s.mouseSpeed + 1) % NS; break;
-          case 1: s.gyroUp = (s.gyroUp + 1) % 4; break;
-          case 2: s.gyroInvX ^= 1; break;
-          case 3: s.gyroInvY ^= 1; break;
-          case 4: s.stickSpeed = (s.stickSpeed + 1) % NS; break;
-          case 5: s.stickUp = (s.stickUp + 1) % 4; break;
-          case 6: s.stickInvX ^= 1; break;
-          case 7: s.stickInvY ^= 1; break;
+        switch (rows_[sel_]) {
+          case G_SPEED: s.mouseSpeed = (s.mouseSpeed + 1) % NS; break;
+          case G_UP: s.gyroUp = (s.gyroUp + 1) % 4; break;
+          case G_INVX: s.gyroInvX ^= 1; break;
+          case G_INVY: s.gyroInvY ^= 1; break;
+          case S_SPEED: s.stickSpeed = (s.stickSpeed + 1) % NS; break;
+          case S_UP: s.stickUp = (s.stickUp + 1) % 4; break;
+          case S_INVX: s.stickInvX ^= 1; break;
+          case S_INVY: s.stickInvY ^= 1; break;
+          case EXIT:
+            settings::saveIfDirty();
+            g_mouseExitReq = true;
+            app::pop();
+            return;
         }
         settings::markDirty();
         app::invalidate();
@@ -847,36 +902,49 @@ class MouseSettingsScreen : public ListScreen {
   }
   void draw() override {
     clear();
-    statusBar("マウス設定");
+    statusBar(mode_ == mouse::Mode::Gyro ? "ジャイロの設定" : mode_ == mouse::Mode::Stick ? "スティックの設定" : "マウスの設定");
     const Settings& s = settings::get();
-    char v[N][16];
     static const char* const kUp[4] = {"画面上", "画面右", "画面下", "画面左"};
-    snprintf(v[0], 16, "%u / 5", s.mouseSpeed + 1);
-    snprintf(v[1], 16, "%s", kUp[s.gyroUp & 3]);
-    snprintf(v[2], 16, "%s", s.gyroInvX ? "反転" : "標準");
-    snprintf(v[3], 16, "%s", s.gyroInvY ? "反転" : "標準");
-    snprintf(v[4], 16, "%u / 5", s.stickSpeed + 1);
-    snprintf(v[5], 16, "%s", kUp[s.stickUp & 3]);
-    snprintf(v[6], 16, "%s", s.stickInvX ? "反転" : "標準");
-    snprintf(v[7], 16, "%s", s.stickInvY ? "反転" : "標準");
-    const char* labels[N] = {"ジャイロ 感度", "ジャイロ 上向き", "ジャイロ 左右", "ジャイロ 上下",
-                             "スティック 感度", "スティック 上向き", "スティック 左右", "スティック 上下"};
-    for (int i = 0; i < ROWS && first_ + i < N; ++i) {
+    const bool both = mode_ == mouse::Mode::Mix;
+    for (int i = 0; i < ROWS && first_ + i < n_; ++i) {
       int idx = first_ + i;
-      listRow(BODY_Y + 1 + i * ROW_H, ROW_H, idx == sel_, labels[idx], v[idx]);
+      uint8_t r = rows_[idx];
+      char label[48], v[16] = "";
+      const char* pre = !both ? "" : r <= G_INVY ? "ジャイロ " : "スティック ";
+      const char* what = "";
+      switch (r) {
+        case G_SPEED: what = "感度"; snprintf(v, 16, "%u / 5", s.mouseSpeed + 1); break;
+        case G_UP: what = "上向き"; snprintf(v, 16, "%s", kUp[s.gyroUp & 3]); break;
+        case G_INVX: what = "左右"; snprintf(v, 16, "%s", s.gyroInvX ? "反転" : "標準"); break;
+        case G_INVY: what = "上下"; snprintf(v, 16, "%s", s.gyroInvY ? "反転" : "標準"); break;
+        case S_SPEED: what = "感度"; snprintf(v, 16, "%u / 5", s.stickSpeed + 1); break;
+        case S_UP: what = "上向き"; snprintf(v, 16, "%s", kUp[s.stickUp & 3]); break;
+        case S_INVX: what = "左右"; snprintf(v, 16, "%s", s.stickInvX ? "反転" : "標準"); break;
+        case S_INVY: what = "上下"; snprintf(v, 16, "%s", s.stickInvY ? "反転" : "標準"); break;
+        case EXIT: pre = ""; what = "アプリを終了"; break;
+      }
+      snprintf(label, sizeof(label), "%s%s", pre, what);
+      listRow(BODY_Y + 1 + i * ROW_H, ROW_H, idx == sel_, label, r == EXIT ? nullptr : v);
     }
-    scrollBar(first_, ROWS, N);
-    hints("B", "次へ", "A", "変更", "C", "保存");
+    scrollBar(first_, ROWS, n_);
+    if (rows_[sel_] == EXIT) hints("B", "次へ", "A", "終了", "C", "戻る");
+    else hints("B", "次へ", "A", "変更", "C", "戻る");
   }
 
  private:
-  static constexpr int N = 8;
+  enum Row : uint8_t { G_SPEED, G_UP, G_INVX, G_INVY, S_SPEED, S_UP, S_INVX, S_INVY, EXIT };
+  mouse::Mode mode_;
+  uint8_t rows_[9] = {};
+  int n_ = 0;
 };
 
 HomeScreen g_home;
-MouseSettingsScreen g_mouseSettings;
-MouseScreen g_mouseGyro(mouse::Mode::Gyro, "mouse", "マウス-ジャイロ");
-MouseScreen g_mouseStick(mouse::Mode::Stick, "mouse-stick", "マウス-スティック");
+MouseSettingsScreen g_setMix(mouse::Mode::Mix);
+MouseSettingsScreen g_setGyro(mouse::Mode::Gyro);
+MouseSettingsScreen g_setStick(mouse::Mode::Stick);
+MouseScreen g_mouseMix(mouse::Mode::Mix, "mouse-mix", "マウス", &g_setMix);
+MouseScreen g_mouseGyro(mouse::Mode::Gyro, "mouse", "マウス-ジャイロ", &g_setGyro);
+MouseScreen g_mouseStick(mouse::Mode::Stick, "mouse-stick", "マウス-スティック", &g_setStick);
 SensorScreen g_sensor;
 OrientScreen g_orient;
 BatteryScreen g_battery;
@@ -886,9 +954,9 @@ SettingsScreen g_settings;
 PowerScreen g_power;
 
 const MenuItem kMenu[] = {
+    {"マウス", Icon::Mouse, &g_mouseMix},
     {"マウス-ジャイロ", Icon::Mouse, &g_mouseGyro},
     {"マウス-スティック", Icon::Hat, &g_mouseStick},
-    {"マウス設定", Icon::Settings, &g_mouseSettings},
     {"3D 姿勢", Icon::Cube, &g_orient},
     {"センサー", Icon::Sensor, &g_sensor},
     {"バッテリー", Icon::Battery, &g_battery},
@@ -900,10 +968,8 @@ const MenuItem kMenu[] = {
 MenuScreen g_menu(kMenu, sizeof(kMenu) / sizeof(kMenu[0]));
 Screen* menuScreen() { return &g_menu; }
 // Home B: the stick mouse when the joystick HAT answers, else the tilt mouse.
-Screen* mouseScreen() {
-  if (joystick::type() == joystick::Type::None) joystick::detect();
-  return joystick::type() != joystick::Type::None ? (Screen*)&g_mouseStick : (Screen*)&g_mouseGyro;
-}
+// Home B: the mixed mouse (tilt, plus the stick when the HAT answers).
+Screen* mouseScreen() { return &g_mouseMix; }
 
 // ---------------------------------------------------------------------------
 // Stack / scheduler state
@@ -941,12 +1007,14 @@ void pop() {
   if (s_depth > 1) {
     s_stack[--s_depth]->leave();
     s_dirty = true;
+    s_stack[s_depth - 1]->resume();  // may pop again (a mouse app exiting)
   }
 }
 
 void home() {
   while (s_depth > 1) s_stack[--s_depth]->leave();
   s_dirty = true;
+  s_stack[0]->resume();
 }
 
 void invalidate() { s_dirty = true; }
@@ -964,7 +1032,7 @@ void tick(uint32_t now) {
   for (Key k = input::next(); k != Key::None; k = input::next()) {
     if (power::onActivity()) continue;  // first press only wakes the screen
     beep();
-    if (k == Key::CLong) {
+    if (k == Key::CLong && !top()->ownsLongC()) {
       home();
       continue;
     }

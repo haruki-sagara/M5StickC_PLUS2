@@ -204,7 +204,7 @@ void cmdMouse(const char* arg) {
     Serial.println("mouse: tilt neutral shifted by 0.2 g (test)");
   }
   Serial.printf("mouse active %d  source %s  v %+.2f %+.2f  buttons %u  scroll %d  speed %u px/s  autozero %lu  chords %lu\n",
-                mouse::active(), mouse::active() ? (mouse::source() == mouse::Source::Joystick ? "hat" : mouse::source() == mouse::Source::Tilt ? "tilt" : "none") : "-",
+                mouse::active(), mouse::active() ? (mouse::source() == mouse::Source::Joystick ? "hat" : mouse::source() == mouse::Source::Tilt ? "tilt" : mouse::source() == mouse::Source::Both ? "both" : "none") : "-",
                 mouse::vx(), mouse::vy(), mouse::buttons(), mouse::scrolling(),
                 settings::mouseSpeedPxPerS(mouse::mode() == mouse::Mode::Stick), (unsigned long)mouse::autoZeros(),
                 (unsigned long)mouse::chordCount());

@@ -1,20 +1,21 @@
 #pragma once
 #include <Arduino.h>
 
-// Pointer engine: turns body tilt (Mode::Gyro) or the joystick HAT
-// (Mode::Stick) and the buttons into BLE mouse reports. Runs only while a
-// mouse app is open; each app uses its own input only.
+// Pointer engine: turns body tilt (Mode::Gyro), the joystick HAT
+// (Mode::Stick) or both added together (Mode::Mix) and the buttons into BLE
+// mouse reports. Runs only while a mouse app is open. Each input uses its own
+// settings (speed, up side, reversal), also when mixed.
 //   A            left button (hold to drag)
 //   B (tap)      right click
 //   B + stick    scroll (vertical wheel / horizontal pan); no right click
-//   HAT press    (Stick only) scroll mode on / off: the stick scrolls
+//   HAT press    (Stick, Mix) scroll mode on / off: the stick scrolls
 //                instead of moving the pointer until pressed again
 //   A + B        recenter (B held then A at any time, or A then B within 0.2 s;
 //                a left press is held back 0.2 s so a chord never clicks)
 namespace mouse {
 
-enum class Source : uint8_t { None, Joystick, Tilt };
-enum class Mode : uint8_t { Gyro, Stick };
+enum class Source : uint8_t { None, Joystick, Tilt, Both };
+enum class Mode : uint8_t { Gyro, Stick, Mix };
 
 void setActive(bool on, Mode m = Mode::Gyro);  // enter / leave (leaving releases buttons)
 Mode mode();
