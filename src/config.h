@@ -3,7 +3,7 @@
 
 // ---- Firmware identity --------------------------------------------------
 #define FW_NAME    "StickBase"
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 
 // ---- M5StickC PLUS2 pin map (official docs, K016-P2) --------------------
 namespace pins {

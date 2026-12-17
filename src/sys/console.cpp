@@ -34,7 +34,7 @@ void cmdHelp() {
       "  hat                  detect joystick HAT and read once\n"
       "  i2cr <addr> <reg> <n> [s]  read n bytes from the HAT bus (hex; s = stop between)\n"
       "  ble [on|off|forget|refresh]  Bluetooth status / switch / delete pairings / host re-reads GATT\n"
-      "  mouse [skew|press a|b|ab|none]  engine status / tests (tilt auto-zero, button hold)\n"
+      "  mouse [press a|b|ab|none]  engine status / test (button hold)\n"
       "  hid <btn> <dx> <dy> [wheel] [pan]   send one raw mouse report (test)"
       "  key a|b|c|A|B|C      inject a button (upper case = long press)\n"
       "  screen               current screen name\n"
@@ -199,14 +199,10 @@ void cmdMouse(const char* arg) {
     mouse::testHold(strchr(w, 'a') != nullptr, strchr(w, 'b') != nullptr);
     Serial.printf("mouse: test hold a=%d b=%d\n", strchr(w, 'a') != nullptr, strchr(w, 'b') != nullptr);
   }
-  if (arg && !strcmp(arg, "skew")) {
-    mouse::testSkewNeutral(0.2f);
-    Serial.println("mouse: tilt neutral shifted by 0.2 g (test)");
-  }
-  Serial.printf("mouse active %d  source %s  v %+.2f %+.2f  buttons %u  scroll %d  speed %u px/s  autozero %lu  chords %lu\n",
+  Serial.printf("mouse active %d  source %s  v %+.2f %+.2f  buttons %u  scroll %d  speed %u px/s  chords %lu\n",
                 mouse::active(), mouse::active() ? (mouse::source() == mouse::Source::Joystick ? "hat" : mouse::source() == mouse::Source::Tilt ? "tilt" : mouse::source() == mouse::Source::Both ? "both" : "none") : "-",
                 mouse::vx(), mouse::vy(), mouse::buttons(), mouse::scrolling(),
-                settings::mouseSpeedPxPerS(mouse::mode() == mouse::Mode::Stick), (unsigned long)mouse::autoZeros(),
+                settings::mouseSpeedPxPerS(mouse::mode() == mouse::Mode::Stick),
                 (unsigned long)mouse::chordCount());
 }
 

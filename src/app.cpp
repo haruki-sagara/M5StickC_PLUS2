@@ -127,7 +127,7 @@ class HomeScreen : public Screen {
 bool g_mouseExitReq = false;  // set by a mouse app's settings ("アプリを終了"), acted on in resume()
 
 // Three mouse apps share this screen and the pointer engine; each uses only its
-// own input: body tilt (Gyro) or the joystick HAT (Stick).
+// own input: body turning (Gyro, air mouse) or the joystick HAT (Stick).
 class MouseScreen : public Screen {
  public:
   MouseScreen(mouse::Mode m, const char* id, const char* title, Screen* settings)
@@ -226,14 +226,16 @@ class MouseScreen : public Screen {
     else snprintf(v, sizeof(v), "%u / 5", (mode_ == mouse::Mode::Stick ? settings::get().stickSpeed : settings::get().mouseSpeed) + 1);
     kv(x, y, w, "感度", v);
     y += 16;
-    const char* st = scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
+    const char* st = mouse::selecting() ? "選択" : scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
     kv(x, y, w, "操作", st, (b || scroll) ? color::OK : color::SUB);
     y += 18;
     fontSmall();
     g.setTextDatum(textdatum_t::middle_left);
     g.setTextColor(color::SUB);
     if (none && mode_ == mouse::Mode::Stick) g.drawString("Mini JoyCを付けてください", x, y);
-    else if (mode_ != mouse::Mode::Gyro && joystick::type() != joystick::Type::None && blehid::ready())
+    else if (mode_ == mouse::Mode::Mix && joystick::type() != joystick::Type::None && blehid::ready())
+      g.drawString("左右に倒すと選択", x, y);
+    else if (mode_ == mouse::Mode::Stick && joystick::type() != joystick::Type::None && blehid::ready())
       g.drawString(mouse::scrollLatched() ? "押し込みで移動に戻る" : "押し込みでスクロール", x, y);
     else if (!blehid::ready() && blehid::state() != blehid::State::Off) g.drawString("PCからペアリング", x, y);
     else g.drawString("A+Bで中心合わせ", x, y);

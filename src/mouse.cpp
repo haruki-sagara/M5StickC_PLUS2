@@ -11,9 +11,42 @@
 namespace mouse {
 namespace {
 
-constexpr float TILT_DEAD_G = 0.08f;   // ignore small hand tremor
-constexpr float TILT_FULL_G = 0.45f;   // ~27 degrees = full speed
+// Gyro (air mouse): the pointer follows how fast the body turns, so it stops
+// as soon as the hand stops (no neutral pose, nothing to drift away from).
+//  - left / right = turning about the vertical (gravity) axis
+//  - up / down    = tipping the pointing end up / down (about the user's
+//                   horizontal "right" axis, chosen by the up-side setting)
+// The bias is removed by the motion service; below GYRO_DEAD_DPS is tremor.
+constexpr float GYRO_DEAD_DPS = 1.5f;
+// Speed curve: slow turns are scaled down (fine aim), fast ones up.
+// gain = clamp(GYRO_CURVE_MIN + rate / GYRO_CURVE_DPS, MIN, MAX)
+// 0.35 + rate/150, then 0.6 + rate/100, were still too slow (user feedback).
+constexpr float GYRO_CURVE_MIN = 0.8f, GYRO_CURVE_MAX = 1.6f, GYRO_CURVE_DPS = 100.0f;
+// px per degree at gain 1 = speed setting (px/s) / this (800 -> 20 px/deg;
+// 60 was too slow).
+constexpr float GYRO_PX_DIV = 40.0f;
+constexpr float GYRO_SCROLL_DEG = 6.0f;    // degrees of turn per wheel notch
+constexpr float GYRO_SHOW_DPS = 150.0f;    // rate drawn at the pad's edge
+constexpr float GYRO_B_SCROLL_DPS = 25.0f; // B + a turn this fast = scroll, not right click
+constexpr uint32_t GYRO_BTN_MUTE_MS = 120; // a button press shakes the body: hold the pointer
+constexpr float GRAV_LP = 0.08f;           // gravity low-pass per sample
+// Mix: stick gestures. Leaving the center, the stick's first clear direction
+// picks the gesture until it is back at the center:
+//   up / down    scroll (wheel)
+//   left / right select: left button held, the stick moves the pointer
+//                (both axes) like a drag, released back at the center
+// HAT press: the left button, held while pressed (click or drag). A long
+// press used to be a right click, which made dragging impossible.
+constexpr float GEST_DECIDE = 0.30f;       // deflection that decides the gesture
+constexpr uint32_t PUSH_SETTLE_MS = 150;   // after a press: the knob wobbles, no new gesture
+enum class Gest : uint8_t { Idle, Scroll, Select };
 constexpr float SCROLL_MAX = 18.0f;    // wheel notches per second at full deflection
+// Mix has its own stick scroll curve (user request), notches per second:
+// slow up to the knee (SLOW * deflection^2), then a straight line up to MAX.
+constexpr float MIX_SCROLL_MAX = 540.0f;
+constexpr float MIX_SCROLL_SLOW = 54.0f;
+constexpr float MIX_SCROLL_KNEE = 0.5f;
+constexpr float MIX_GYRO_SCROLL_GAIN = 15.0f;  // Mix, B + turn: times GYRO_SCROLL_DEG's rate
 constexpr uint32_t REDETECT_MS = 2000;
 // A then B within this window = the A+B chord (recenter). The left press is
 // held back for this long so a chord never leaks a left click to the host;
@@ -39,9 +72,11 @@ Mode s_mode = Mode::Gyro;
 bool s_armed = false;          // false until every button is released after entry
 Source s_src = Source::None;
 float s_vx = 0, s_vy = 0;
-float s_tvx = 0, s_tvy = 0;   // last tilt vector before the direction setting
 float s_accX = 0, s_accY = 0, s_accW = 0, s_accP = 0;
-float s_tiltX0 = 0, s_tiltY0 = 0;
+float s_up[3] = {0, 0, 0};      // low-passed gravity (up) in body axes
+bool s_upOk = false;
+uint32_t s_gyroMuteUntil = 0;
+uint32_t s_lastGyro = 0;         // millis of the previous IMU sample used
 uint8_t s_btn = 0, s_sentBtn = 0;
 bool s_bDown = false, s_bScrolled = false;
 uint32_t s_bSince = 0;
@@ -49,17 +84,11 @@ uint8_t s_rightPulse = 0;      // ticks left to hold a tap-generated right click
 bool s_scroll = false;
 bool s_scrollLatch = false;    // HAT press toggles: the stick scrolls
 bool s_stickBtnWas = false;
+Gest s_gest = Gest::Idle;      // Mix only
+bool s_stickCentered = false;  // a gesture starts only after the stick was seen centered
+uint32_t s_pushUp = 0;
+bool s_pushBlock = false;     // this HAT press does not count (it overlapped an A+B chord)
 uint32_t s_last = 0, s_lastSend = 0, s_lastDetect = 0;
-
-bool s_baseReady = false;
-uint8_t s_baseN = 0;
-float s_baseSumX = 0, s_baseSumY = 0;
-struct RestWindow {
-  uint32_t since;
-  float minX, maxX, minY, maxY, sumX, sumY;
-  uint16_t n;
-} s_rest{};
-uint32_t s_autoZeros = 0;
 
 bool s_aDown = false;
 bool s_aPending = false;       // A is down but its left press is not sent yet
@@ -70,52 +99,50 @@ bool s_chord = false;          // A+B chord active: everything muted until both 
 uint32_t s_chords = 0;
 bool s_testA = false, s_testB = false;
 
-float shape(float v, float dead, float full) {
-  float a = fabsf(v);
-  if (a <= dead) return 0;
-  float r = (a - dead) / (full - dead);
-  if (r > 1) r = 1;
-  return v < 0 ? -r : r;
-}
-
-// Returns false unless the IMU delivered a new sample (never reuses stale data).
-bool readTiltRaw(float& x, float& y, float* gyroDps = nullptr) {
+// One fresh IMU sample -> turn of the body this sample, in degrees, as
+// pointer axes (x right, y down) before the reversal settings. Returns false
+// when no new sample arrived (never reuses stale data).
+bool readGyroTurn(float dt, float& dx, float& dy) {
   if (!motion::fresh()) return false;
-  float ax, ay, az;
-  motion::accel(ax, ay, az);
-  if (gyroDps) *gyroDps = motion::gyroMag();
-  // Same axes as the Sensor screen's bubble, inverted: the pointer moves
-  // "downhill". Flipped display = rotated 180 degrees = both axes negated.
-  // NOTE: direction not yet confirmed by physically tilting the device.
-  x = ay;
-  y = ax;
-  if (settings::get().flip) { x = -x; y = -y; }
-  return true;
-}
-
-void restStart(uint32_t now, float x, float y) {
-  s_rest = {now, x, x, y, y, x, y, 1};
-}
-
-// Feeds one sample; returns true (with the mean pose) when the body has been
-// still for REST_MS.
-bool restUpdate(uint32_t now, float x, float y, float gyro, float& mx, float& my) {
-  if (gyro >= REST_GYRO_DPS) { restStart(now, x, y); return false; }
-  RestWindow& r = s_rest;
-  r.minX = fminf(r.minX, x); r.maxX = fmaxf(r.maxX, x);
-  r.minY = fminf(r.minY, y); r.maxY = fmaxf(r.maxY, y);
-  if (r.maxX - r.minX > REST_SPAN_G || r.maxY - r.minY > REST_SPAN_G) { restStart(now, x, y); return false; }
-  r.sumX += x; r.sumY += y; r.n++;
-  if (now - r.since < REST_MS) return false;
-  mx = r.sumX / r.n;
-  my = r.sumY / r.n;
-  restStart(now, x, y);
+  float a[3], w[3];
+  motion::accel(a[0], a[1], a[2]);
+  motion::gyro(w[0], w[1], w[2]);
+  if (!s_upOk) { for (int i = 0; i < 3; ++i) s_up[i] = a[i]; s_upOk = true; }
+  else for (int i = 0; i < 3; ++i) s_up[i] += (a[i] - s_up[i]) * GRAV_LP;
+  float n = sqrtf(s_up[0] * s_up[0] + s_up[1] * s_up[1] + s_up[2] * s_up[2]);
+  if (n < 0.3f) return false;  // free fall / violent shake: no usable "up"
+  const float u[3] = {s_up[0] / n, s_up[1] / n, s_up[2] / n};
+  // The user's right in body axes (IMU: +X = UI top, +Y = UI left; flip
+  // rotates the UI 180 degrees). The up-side setting turns the grip by 90s.
+  const Settings& cfg = settings::get();
+  const float sg = cfg.flip ? -1.0f : 1.0f;
+  float r[3] = {0, 0, 0};
+  switch (cfg.gyroUp & 3) {
+    case 1: r[0] = -sg; break;  // UI right is up: right = UI bottom
+    case 2: r[1] = sg; break;   // upside down: right = UI left
+    case 3: r[0] = sg; break;   // UI left is up: right = UI top
+    default: r[1] = -sg; break; // right = UI right
+  }
+  // Horizontal part of "right" (the axis the pointing end tips about).
+  float d = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
+  float h[3] = {r[0] - d * u[0], r[1] - d * u[1], r[2] - d * u[2]};
+  float hn = sqrtf(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+  if (hn < 0.35f) { h[0] = r[0]; h[1] = r[1]; h[2] = r[2]; hn = 1; }  // "right" points up/down: use it as is
+  // Turning left about "up" is positive (right-hand rule): pointer x = -yaw.
+  // Tipping the pointing end up is positive about "right": pointer y (down) = -pitch.
+  float yaw = w[0] * u[0] + w[1] * u[1] + w[2] * u[2];
+  float pitch = (w[0] * h[0] + w[1] * h[1] + w[2] * h[2]) / hn;
+  float vx = -yaw, vy = -pitch;
+  float rate = sqrtf(vx * vx + vy * vy);
+  if (rate <= GYRO_DEAD_DPS) { dx = dy = 0; return true; }
+  float k = (rate - GYRO_DEAD_DPS) / rate;  // soft dead zone: no step at its edge
+  dx = vx * k * dt;
+  dy = vy * k * dt;
   return true;
 }
 
 void clearMotion() {
   s_vx = s_vy = 0;
-  s_tvx = s_tvy = 0;
   s_accX = s_accY = s_accW = s_accP = 0;
 }
 
@@ -142,6 +169,14 @@ float clampUnit(float& x, float& y) {
   return m;
 }
 
+// Stick scroll speed (notches per second) at deflection m, 0..1.
+float stickScrollRate(float m, bool mix) {
+  if (!mix) return m * m * SCROLL_MAX;
+  if (m <= MIX_SCROLL_KNEE) return m * m * MIX_SCROLL_SLOW;
+  constexpr float atKnee = MIX_SCROLL_KNEE * MIX_SCROLL_KNEE * MIX_SCROLL_SLOW;
+  return atKnee + (MIX_SCROLL_MAX - atKnee) * (m - MIX_SCROLL_KNEE) / (1.0f - MIX_SCROLL_KNEE);
+}
+
 // Emits the integer part of an accumulator, keeping the remainder.
 int8_t take(float& acc) {
   float v = acc;
@@ -163,10 +198,15 @@ void setActive(bool on, Mode m) {
   s_rightPulse = s_leftPulse = 0;
   s_bDown = s_bScrolled = s_scroll = false;
   s_scrollLatch = s_stickBtnWas = false;
+  s_gest = Gest::Idle;
+  s_stickCentered = s_pushBlock = false;
   s_aDown = s_aPending = s_leftOn = s_chord = false;
   if (on) {
     s_armed = false;
     s_src = Source::None;
+    s_upOk = false;
+    s_gyroMuteUntil = 0;
+    s_lastGyro = 0;
     if (s_mode != Mode::Gyro && joystick::type() == joystick::Type::None) joystick::detect();
     recenter();
     s_last = s_lastDetect = millis();
@@ -186,10 +226,7 @@ void recenter() {
     joystick::State st;
     if (joystick::read(st)) joystick::captureCenter();
   }
-  // Tilt neutral is (re)built from fresh samples in tick().
-  s_baseReady = false;
-  s_baseN = 0;
-  s_baseSumX = s_baseSumY = 0;
+  // The gyro has no neutral (it follows turning, not the pose).
   clearMotion();
 }
 
@@ -218,54 +255,44 @@ void tick(uint32_t now) {
       if (joystick::detect() != joystick::Type::None) recenter();
     }
   }
+  // Gyro: degrees turned this tick (gtx, gty) and the turn rate (dps).
+  float gtx = 0, gty = 0, gRate = 0;
   if (useTilt) {
     haveTilt = true;
-    float tx, ty, gyro = 0;
-    bool fresh = readTiltRaw(tx, ty, &gyro);
-    if (fresh && !s_baseReady) {
-      if (++s_baseN > BASE_SKIP) { s_baseSumX += tx; s_baseSumY += ty; }
-      if (s_baseN >= BASE_SKIP + BASE_SAMPLES) {
-        s_tiltX0 = s_baseSumX / BASE_SAMPLES;
-        s_tiltY0 = s_baseSumY / BASE_SAMPLES;
-        s_baseReady = true;
-        restStart(now, tx, ty);
+    // The IMU may deliver less often than the loop runs: integrate over the
+    // time since the previous sample, not the loop's tick.
+    float gdt = s_lastGyro ? (now - s_lastGyro) / 1000.0f : dt;
+    if (gdt > 0.05f) gdt = 0.05f;
+    if (motion::fresh()) s_lastGyro = now;
+    if (readGyroTurn(gdt, gtx, gty)) {
+      const Settings& cfg = settings::get();
+      if (cfg.gyroInvX) gtx = -gtx;
+      if (cfg.gyroInvY) gty = -gty;
+      if (gdt > 0) {
+        gRate = sqrtf(gtx * gtx + gty * gty) / gdt;
+        gx = gtx / gdt / GYRO_SHOW_DPS;
+        gy = gty / gdt / GYRO_SHOW_DPS;
       }
-    } else if (fresh) {
-      float mx, my;
-      if (restUpdate(now, tx, ty, gyro, mx, my)) {
-        bool moved = fabsf(mx - s_tiltX0) > TILT_DEAD_G * 0.5f || fabsf(my - s_tiltY0) > TILT_DEAD_G * 0.5f;
-        s_tiltX0 = mx;
-        s_tiltY0 = my;
-        if (moved) {
-          s_autoZeros++;
-          s_accX = s_accY = 0;
-          diag::logf("mouse: tilt neutral re-taken (body still)");
-        }
-      }
-    }
-    if (s_baseReady) {
-      // Between fresh samples keep the last vector instead of dropping to 0.
-      if (fresh) {
-        s_tvx = shape(tx - s_tiltX0, TILT_DEAD_G, TILT_FULL_G);
-        s_tvy = shape(ty - s_tiltY0, TILT_DEAD_G, TILT_FULL_G);
-      }
-      gx = s_tvx;
-      gy = s_tvy;
     }
   }
   s_src = haveStick && haveTilt ? Source::Both : haveStick ? Source::Joystick : haveTilt ? Source::Tilt : Source::None;
   orient(sx, sy, true);
-  orient(gx, gy, false);
-  // Each input: squared curve (fine control near the center) and its own speed.
-  const float ms = clampUnit(sx, sy), mg = clampUnit(gx, gy);
-  const float speedS = settings::mouseSpeedPxPerS(true), speedG = settings::mouseSpeedPxPerS(false);
-  float vxPx = sx * ms * speedS + gx * mg * speedG;
-  float vyPx = sy * ms * speedS + gy * mg * speedG;
-  // Combined deflection (shown on screen, used for scrolling), at most 1.
-  float x = sx * ms + gx * mg, y = sy * ms + gy * mg;
-  float m = clampUnit(x, y);
+  // Stick: squared curve (fine control near the center) at its own speed.
+  const float ms = clampUnit(sx, sy);
+  const float speedS = settings::mouseSpeedPxPerS(true);
+  float vxPx = sx * ms * speedS;
+  float vyPx = sy * ms * speedS;
+  // Gyro: pixels for the degrees turned, with the speed curve.
+  float gk = GYRO_CURVE_MIN + gRate / GYRO_CURVE_DPS;
+  if (gk > GYRO_CURVE_MAX) gk = GYRO_CURVE_MAX;
+  const float pxPerDeg = settings::mouseSpeedPxPerS(false) / GYRO_PX_DIV * gk;
+  // Shown deflection (stick plus turn rate), at most 1.
+  clampUnit(gx, gy);
+  float x = sx * ms + gx, y = sy * ms + gy;
+  clampUnit(x, y);
   s_vx = x;
   s_vy = y;
+  const bool gyroMuted = (int32_t)(now - s_gyroMuteUntil) < 0;
 
   // ---- buttons -----------------------------------------------------------
   const bool aDown = M5.BtnA.isPressed() || s_testA;
@@ -277,6 +304,7 @@ void tick(uint32_t now) {
   }
   const bool aPressed = aDown && !s_aDown;
   const bool bPressed = bDown && !s_bDown;
+  if (aDown != s_aDown || bDown != s_bDown || stickBtn != s_stickBtnWas) s_gyroMuteUntil = now + GYRO_BTN_MUTE_MS;
   // A+B chord = recenter. It needs a deliberate press, so holding B to scroll
   // never recenters by itself:
   //  - A pressed while B is down (B first, at any time; also both in the
@@ -303,8 +331,10 @@ void tick(uint32_t now) {
     s_btn = 0;
     s_scroll = false;
     s_stickBtnWas = stickBtn;  // a press during the chord does not toggle
+    s_pushBlock = true;        // nor press the left button
+    s_gest = Gest::Idle;
+    s_stickCentered = false;
     clearMotion();
-    m = 0;
   } else {
     // A: left press after the chord window; a tap shorter than it is a click.
     if (aPressed) { s_aPending = true; s_aSince = now; }
@@ -320,13 +350,28 @@ void tick(uint32_t now) {
       s_leftOn = false;
     }
     // B: tap = right click, B + stick = scroll.
-    if (bDown && m > 0) s_bScrolled = true;
+    if (bDown && (ms > 0 || gRate >= GYRO_B_SCROLL_DPS)) s_bScrolled = true;
     if (!bDown && s_bDown && !s_bScrolled && now - s_bSince < timing::LONG_PRESS_MS) {
       s_rightPulse = 2;  // tap: press now, release on a later report
     }
     s_bDown = bDown;
-    // HAT press: scroll mode on / off (on the press, once per press).
-    if (stickBtn && !s_stickBtnWas) {
+    if (s_mode == Mode::Mix) {
+      // HAT press = left button while held (sent at once: click or drag).
+      if (stickBtn && !s_stickBtnWas) { s_pushBlock = false; diag::logf("mouse: HAT press, left down"); }
+      if (!stickBtn && s_stickBtnWas) s_pushUp = now;
+      // Stick gesture: decided once per excursion from the center.
+      if (ms == 0) {
+        if (s_gest == Gest::Select) diag::logf("mouse: select end");
+        s_gest = Gest::Idle;
+        s_stickCentered = true;
+      } else if (s_gest == Gest::Idle && s_stickCentered && !bDown && !stickBtn &&
+                 now - s_pushUp >= PUSH_SETTLE_MS && ms >= GEST_DECIDE) {
+        s_gest = fabsf(sx) > fabsf(sy) ? Gest::Select : Gest::Scroll;
+        s_stickCentered = false;
+        diag::logf("mouse: stick %s", s_gest == Gest::Select ? "select (left held)" : "scroll");
+      }
+    } else if (stickBtn && !s_stickBtnWas) {
+      // HAT press: scroll mode on / off (on the press, once per press).
       s_scrollLatch = !s_scrollLatch;
       s_accX = s_accY = s_accW = s_accP = 0;
       diag::logf("mouse: scroll mode %s", s_scrollLatch ? "on" : "off");
@@ -335,7 +380,8 @@ void tick(uint32_t now) {
     s_scroll = (bDown && s_bScrolled) || s_scrollLatch;
 
     uint8_t btn = 0;
-    if (s_leftOn) btn |= 0x01;
+    if (s_leftOn || s_gest == Gest::Select) btn |= 0x01;
+    if (s_mode == Mode::Mix && stickBtn && !s_pushBlock) btn |= 0x01;
     if (s_leftPulse) { btn |= 0x01; s_leftPulse--; }
     if (s_rightPulse) { btn |= 0x02; s_rightPulse--; }
     s_btn = btn;
@@ -343,13 +389,35 @@ void tick(uint32_t now) {
   const uint8_t btn = s_btn;
 
   // ---- motion --------------------------------------------------------------
-  if (s_scroll) {
-    // squared curve: fine control near center
-    s_accW += -y * m * SCROLL_MAX * dt;  // stick up / tilt away = scroll up
-    s_accP += x * m * SCROLL_MAX * dt;
-  } else if (m > 0) {
-    s_accX += vxPx * dt;
-    s_accY += vyPx * dt;
+  if (s_chord) {
+    // muted (cleared above)
+  } else {
+    // Stick role. Stick app: moves, or scrolls (B / scroll mode). Mix: its
+    // gesture; with none, B + stick still scrolls.
+    // Stick scroll: stickScrollRate() along the stick's direction (up = scroll up).
+    const bool mix = s_mode == Mode::Mix;
+    const float scrollK = ms > 0 ? stickScrollRate(ms, mix) / ms : 0;  // per unit of sx / sy
+    const float gyroScrollK = mix ? MIX_GYRO_SCROLL_GAIN : 1.0f;
+    if (mix && s_gest == Gest::Scroll) {
+      s_accW += -sy * scrollK * dt;
+    } else if (mix && s_gest == Gest::Select) {
+      s_accX += vxPx * dt;
+      s_accY += vyPx * dt;
+    } else if (s_scroll) {
+      s_accW += -sy * scrollK * dt;
+      s_accP += sx * scrollK * dt;
+    } else if (!mix) {
+      s_accX += vxPx * dt;
+      s_accY += vyPx * dt;
+    }
+    // Gyro: notches / pixels per degree turned (tip the end up = scroll up).
+    if (!gyroMuted && s_scroll) {
+      s_accW += -gty / GYRO_SCROLL_DEG * gyroScrollK;
+      s_accP += gtx / GYRO_SCROLL_DEG * gyroScrollK;
+    } else if (!gyroMuted) {
+      s_accX += gtx * pxPerDeg;
+      s_accY += gty * pxPerDeg;
+    }
   }
 
   if (!blehid::ready()) {
@@ -391,8 +459,8 @@ Source source() { return s_src; }
 const char* sourceName(Source s) {
   switch (s) {
     case Source::Joystick: return "HAT";
-    case Source::Tilt: return "傾き";
-    case Source::Both: return "傾き+HAT";
+    case Source::Tilt: return "ジャイロ";
+    case Source::Both: return "ジャイロ+HAT";
     default: return "なし";
   }
 }
@@ -400,17 +468,13 @@ const char* sourceName(Source s) {
 float vx() { return s_vx; }
 float vy() { return s_vy; }
 uint8_t buttons() { return s_btn; }
-bool scrolling() { return s_scroll; }
+bool scrolling() { return s_scroll || s_gest == Gest::Scroll; }
+bool selecting() { return s_gest == Gest::Select; }
 bool scrollLatched() { return s_scrollLatch; }
-uint32_t autoZeros() { return s_autoZeros; }
 uint32_t chordCount() { return s_chords; }
 void testHold(bool a, bool b) {
   s_testA = a;
   s_testB = b;
-}
-void testSkewNeutral(float g) {
-  s_tiltX0 += g;
-  s_tiltY0 += g;
 }
 
 }  // namespace mouse
