@@ -177,6 +177,7 @@ class MouseScreen : public Screen {
     sig |= (uint32_t)mouse::source() << 20;
     sig |= (uint32_t)blehid::state() << 24;
     sig |= (uint32_t)voice::state() << 28;
+    sig |= (uint32_t)mouse::hanging() << 30;
     if (sig == sig_) return false;
     sig_ = sig;
     return true;
@@ -239,7 +240,7 @@ class MouseScreen : public Screen {
     else snprintf(v, sizeof(v), "%u / 5", (mode_ == mouse::Mode::Stick ? settings::get().stickSpeed : settings::get().mouseSpeed) + 1);
     kv(x, y, w, "感度", v);
     y += 16;
-    const char* st = speak ? "音声入力" : mouse::selecting() ? "選択" : scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
+    const char* st = speak ? "音声入力" : mouse::selecting() ? "選択" : scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : mouse::hanging() ? "吊り下げ中" : "-";
     kv(x, y, w, "操作", st, (b || scroll || speak) ? color::OK : color::SUB);
     y += 18;
     fontSmall();

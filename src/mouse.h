@@ -37,6 +37,7 @@ uint8_t buttons();         // bit0 left, bit1 right
 bool scrolling();
 bool selecting();           // Mix: stick left/right selection (left button held)
 bool scrollLatched();       // stick mode: scroll mode switched on with the HAT press
+bool hanging();            // Mix: hung by the strap (HAT end down), the gyro is ignored
 uint32_t chordCount();     // A+B recenters so far (the UI shows a toast on change)
 void testHold(bool a, bool b);  // test hook: OR these into the physical A / B state
 

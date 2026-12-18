@@ -208,11 +208,11 @@ void cmdMouse(const char* arg) {
     mouse::testHold(strchr(w, 'a') != nullptr, strchr(w, 'b') != nullptr);
     Serial.printf("mouse: test hold a=%d b=%d\n", strchr(w, 'a') != nullptr, strchr(w, 'b') != nullptr);
   }
-  Serial.printf("mouse active %d  source %s  v %+.2f %+.2f  buttons %u  scroll %d  speed %u px/s  chords %lu\n",
+  Serial.printf("mouse active %d  source %s  v %+.2f %+.2f  buttons %u  scroll %d  speed %u px/s  chords %lu  hanging %d\n",
                 mouse::active(), mouse::active() ? (mouse::source() == mouse::Source::Joystick ? "hat" : mouse::source() == mouse::Source::Tilt ? "tilt" : mouse::source() == mouse::Source::Both ? "both" : "none") : "-",
                 mouse::vx(), mouse::vy(), mouse::buttons(), mouse::scrolling(),
                 settings::mouseSpeedPxPerS(mouse::mode() == mouse::Mode::Stick),
-                (unsigned long)mouse::chordCount());
+                (unsigned long)mouse::chordCount(), mouse::hanging());
 }
 
 // Test hook: one raw report. Callers must send a release ("hid 0 0 0") after

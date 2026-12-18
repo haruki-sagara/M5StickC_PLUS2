@@ -31,6 +31,14 @@ constexpr float GYRO_SHOW_DPS = 150.0f;    // rate drawn at the pad's edge
 constexpr float GYRO_B_SCROLL_DPS = 25.0f; // B + a turn this fast = scroll, not right click
 constexpr uint32_t GYRO_BTN_MUTE_MS = 120; // a button press shakes the body: hold the pointer
 constexpr float GRAV_LP = 0.08f;           // gravity low-pass per sample
+// Mix: hung from the strap (the hole is at the A / USB end, so the HAT end
+// points down) the body swings and turns by itself; the gyro is then ignored.
+// "Down" = the HAT end (+Y) within HANG_IN of straight down; it counts as
+// picked up again only after leaving HANG_OUT for HANG_EXIT_MS (a swing does
+// not flicker it).
+constexpr float HANG_IN_COS = -0.819f;     // cos(145 deg): within 35 deg of down
+constexpr float HANG_OUT_COS = -0.643f;    // cos(130 deg): more than 50 deg from down
+constexpr uint32_t HANG_EXIT_MS = 300;
 // Mix: stick gestures. Leaving the center, the stick's first clear direction
 // picks the gesture until it is back at the center:
 //   up / down    scroll (wheel)
@@ -76,6 +84,8 @@ float s_vx = 0, s_vy = 0;
 float s_accX = 0, s_accY = 0, s_accW = 0, s_accP = 0;
 float s_up[3] = {0, 0, 0};      // low-passed gravity (up) in body axes
 bool s_upOk = false;
+bool s_hanging = false;          // Mix: hung by the strap, gyro ignored
+uint32_t s_hangOutSince = 0;
 uint32_t s_gyroMuteUntil = 0;
 uint32_t s_lastGyro = 0;         // millis of the previous IMU sample used
 uint8_t s_btn = 0, s_sentBtn = 0;
@@ -207,6 +217,8 @@ void setActive(bool on, Mode m) {
     s_armed = false;
     s_src = Source::None;
     s_upOk = false;
+    s_hanging = false;
+    s_hangOutSince = 0;
     s_gyroMuteUntil = 0;
     s_lastGyro = 0;
     if (s_mode != Mode::Gyro && joystick::type() == joystick::Type::None) joystick::detect();
@@ -231,6 +243,20 @@ void recenter() {
   }
   // The gyro has no neutral (it follows turning, not the pose).
   clearMotion();
+}
+
+static void updateHanging(uint32_t now) {
+  const float n = sqrtf(s_up[0] * s_up[0] + s_up[1] * s_up[1] + s_up[2] * s_up[2]);
+  if (n < 0.3f) return;  // no usable "up": keep the current state
+  const float c = s_up[1] / n;  // +1 = HAT end up, -1 = HAT end down
+  if (!s_hanging) {
+    if (c < HANG_IN_COS) { s_hanging = true; s_hangOutSince = 0; diag::logf("mouse: hanging, gyro off"); }
+  } else if (c > HANG_OUT_COS) {
+    if (!s_hangOutSince) s_hangOutSince = now ? now : 1;
+    if (now - s_hangOutSince >= HANG_EXIT_MS) { s_hanging = false; diag::logf("mouse: picked up, gyro on"); }
+  } else {
+    s_hangOutSince = 0;
+  }
 }
 
 void tick(uint32_t now) {
@@ -276,6 +302,10 @@ void tick(uint32_t now) {
         gx = gtx / gdt / GYRO_SHOW_DPS;
         gy = gty / gdt / GYRO_SHOW_DPS;
       }
+    }
+    if (s_mode == Mode::Mix && s_upOk) {
+      updateHanging(now);
+      if (s_hanging) gtx = gty = gRate = gx = gy = 0;
     }
   }
   s_src = haveStick && haveTilt ? Source::Both : haveStick ? Source::Joystick : haveTilt ? Source::Tilt : Source::None;
@@ -497,6 +527,7 @@ uint8_t buttons() { return s_btn; }
 bool scrolling() { return s_scroll || s_gest == Gest::Scroll; }
 bool selecting() { return s_gest == Gest::Select; }
 bool scrollLatched() { return s_scrollLatch; }
+bool hanging() { return s_active && s_hanging; }
 uint32_t chordCount() { return s_chords; }
 void testHold(bool a, bool b) {
   s_testA = a;
