@@ -9,6 +9,7 @@ namespace {
 Bus s_ex = Bus::Internal;
 bool s_exReady = false;
 bool s_hatLocked = false;
+bool s_hatParked = false;  // parkHat(): locked until the next reset
 
 m5::I2C_Class& busFor(Bus b) { return b == Bus::Internal ? M5.In_I2C : M5.Ex_I2C; }
 
@@ -61,6 +62,7 @@ bool select(Bus b) {
 Bus current() { return s_ex; }
 
 void lockHat(bool on) {
+  if (!on && s_hatParked) return;
   if (on == s_hatLocked) return;
   if (on && s_exReady && s_ex == Bus::Hat) {
     M5.Ex_I2C.release();
@@ -70,6 +72,11 @@ void lockHat(bool on) {
 }
 
 bool hatLocked() { return s_hatLocked; }
+
+void parkHat() {
+  lockHat(true);
+  s_hatParked = true;
+}
 
 int scan(Bus b, uint8_t* found, int maxFound) {
   if (!select(b)) return -1;

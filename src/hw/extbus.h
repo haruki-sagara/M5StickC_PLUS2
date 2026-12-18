@@ -14,6 +14,11 @@ Bus current();
 // HAT bus cannot be selected, and is set up from scratch afterwards.
 void lockHat(bool on);
 bool hatLocked();
+// Before a reset from outside (flashing): let go of the HAT bus for good, so a
+// reset can never cut the Mini JoyC off mid-byte. A HAT cut off mid-byte holds
+// SDA = G0 low, and the chip then starts in its download mode instead of the
+// firmware. Only a reset undoes this.
+void parkHat();
 // Fills found[] with up to maxFound addresses, returns the count.
 int scan(Bus b, uint8_t* found, int maxFound);
 bool probe(Bus b, uint8_t addr);

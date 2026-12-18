@@ -201,7 +201,7 @@ python tools/stickctl.py shot docs/shots/now.png
 python tools/stickctl.py synctime
 ```
 
-主なコマンド: `info` `bat` `imu` `rtc` `time` `i2c [int|hat|grove]` `i2cr <アドレス> <レジスタ> <バイト数> [s]`（HATのバスから読む。s でSTOPをはさむ。Mini JoyCには1バイト・s で） `hat` `ble [on|off|forget]` `voice [start|stop]`（音声入力。引数なしで状態） `orient [on|off|zero]`（姿勢。onで `Q w x y z` 行を送り続ける。PCの3DページのUSB接続が使う。状態の行にBluetoothで送っているかも出る） `mouse [press a|b|ab|none]`（ボタン押下の再現テスト） `hid <ボタン> <dx> <dy> [ホイール] [横]`（テスト用にレポートを1件送る。押したら必ず `hid 0 0 0` で離す） `key a|b|c|A|B|C`（大文字は長押し） `screen` `shot` `cfg` `set <名前> <値>`（マウスは speed=ジャイロ感度・sspeed=スティック感度・gix/giy/six/siy=反転） `save` `log` `stat`（ループ時間の統計をリセット） `reboot` `off` `test panic|hang`（障害を起こして確かめる用）。ポートを開いても本体はリセットされません。
+主なコマンド: `info` `bat` `imu` `rtc` `time` `i2c [int|hat|grove]` `i2cr <アドレス> <レジスタ> <バイト数> [s]`（HATのバスから読む。s でSTOPをはさむ。Mini JoyCには1バイト・s で） `hat` `ble [on|off|forget]` `voice [start|stop]`（音声入力。引数なしで状態） `hat park`（次の再起動までHATのバスを手放す。書き込みの前に自動で送る） `orient [on|off|zero]`（姿勢。onで `Q w x y z` 行を送り続ける。PCの3DページのUSB接続が使う。状態の行にBluetoothで送っているかも出る） `mouse [press a|b|ab|none]`（ボタン押下の再現テスト） `hid <ボタン> <dx> <dy> [ホイール] [横]`（テスト用にレポートを1件送る。押したら必ず `hid 0 0 0` で離す） `key a|b|c|A|B|C`（大文字は長押し） `screen` `shot` `cfg` `set <名前> <値>`（マウスは speed=ジャイロ感度・sspeed=スティック感度・gix/giy/six/siy=反転） `save` `log` `stat`（ループ時間の統計をリセット） `reboot` `off` `test panic|hang`（障害を起こして確かめる用）。ポートを開いても本体はリセットされません。
 
 ループの各段階で100ms以上かかったものは、`slow: <段階名> <ms>` としてログに残ります。`shot` は画面データ（約64KB）を115200bpsで送るため、実行中の約5.6秒はループが止まります（ウォッチドッグは送信中にリセットしています）。
 
@@ -210,6 +210,12 @@ python tools/stickctl.py synctime
 ```powershell
 python -m platformio run -t upload
 ```
+
+書き込みの前後では、`tools/upload_guard.py` が自動で動きます（`platformio.ini` の `extra_scripts`）:
+
+- **前**: 本体に `hat park` を送り、HATの通信を止めます。読み取りの途中でリセットされないためです（古い版は応答しないので、そのまま進みます）。
+- **後**: 本体を再起動して起動の出力を読みます。書き込み待ちで止まっていたら、ROMの書き込み用プログラムからG26にクロックを送ってHATにG0を放させ、もう一度起動します。フラッシュには書きません。戻らなければ、HATを抜くよう表示して失敗で終わります。
+- 確かめたこと（2026-12-18）: 書き込み2回とも起動を確認しました。HATを読んでいる間にリセットを繰り返すと13回目で止まり、クロック8回でG0が放されて起動しました。
 
 工場出荷時のファームウェアに戻すとき（バックアップから）。バックアップ（`backup/factory_full_8MB.bin`）は、M5Stack社のファームウェアと本体固有のデータを含むため、リポジトリには入れていません。自分の本体から先に吸い出しておきます:
 
@@ -292,7 +298,7 @@ python -m esptool --port COM20 --baud 1500000 write-flash 0 backup/factory_full_
 ## 未確認・制約
 
 - **音声入力（0.7.0）**: 人の声で話して文字になることは、使う人に確かめてもらいました（2026-12-18）。長く話したときの認識の精度は測っていません。試験の途中で、このPCの入力パネル（Win+H と Win+.）がPC側の操作でも開かなくなりました。原因は分かっていません。Windowsの TextInputHost を終了させる（Windowsが自動で立ち上げ直す）と直りました。Windowsがマイクを閉じるのに3秒かかったことが1回あり、本体は2.5秒で終わりの扱いにして、マイクの送信を止めました。
-- **HATの通信中のリセット**: 書き込みなどで本体がHATの読み取り中にリセットされると、HATがG0をLowに押さえたままになり、書き込み待ちの状態（画面が動かない）で起動することがあります（1回発生）。HATを抜いて電源を入れ直せば起動するはずです（このときは抜かずに、PCからG26にクロックを送って戻しました）。
+- **HATの通信中のリセット**: 本体がHATの読み取りの途中でリセットされると、HATがSDA（G0）をLowに押さえたままになり、書き込み待ちの状態（画面が動かない）で起動します。G0は起動の向きを決めるピンだからです。書き込みのときは自動で防ぎ、起きても自動で戻します（下の「ビルドと書き込み」）。それ以外で起きたら `python tools/hatfix.py COM20` で戻せます。だめならHATを抜いて電源ボタンを押してください。
 
 - **本体を実際に回したときの向きの一致**: 軸は公式の軸図と静止状態の重力で合わせました。手で回して、モデルが同じ向きに回るかは確かめていません。UIを正しい向きにしたとき、Aボタンが画面の右に来るのは、表示ライブラリの回転設定（rotation 1）から求めたものです。
 - **USB（予備）の接続**: ブラウザでポートを選ぶところから先は試していません（ポートの選択に人の操作が要るため）。Bluetooth側は、Chromeで受け取れるところまで確かめました（上の「0.4.0で確かめたこと」）。

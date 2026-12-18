@@ -33,7 +33,7 @@ void cmdHelp() {
       "  rtc                  read RTC\n"
       "  time YYYY-MM-DD HH:MM:SS   set RTC\n"
       "  i2c [int|hat|grove]  scan a bus (default: all)\n"
-      "  hat                  detect joystick HAT and read once\n"
+      "  hat [park]           detect joystick HAT and read once; park = leave its bus until reset (before flashing)\n"
       "  i2cr <addr> <reg> <n> [s]  read n bytes from the HAT bus (hex; s = stop between)\n"
       "  ble [on|off|forget]  Bluetooth status / switch / delete pairings\n"
       "  mouse [press a|b|ab|none]  engine status / test (button hold)\n"
@@ -160,7 +160,13 @@ void cmdI2cRead(const char* arg) {
   Serial.println();
 }
 
-void cmdHat() {
+void cmdHat(const char* arg) {
+  if (arg && !strcmp(arg, "park")) {
+    // Runs between loop stages, so no HAT transfer is in progress here.
+    extbus::parkHat();
+    Serial.println("hat: parked until reset");
+    return;
+  }
   joystick::Type t = joystick::detect();
   Serial.printf("hat: %s\n", joystick::typeName(t));
   joystick::State s;
@@ -257,7 +263,7 @@ void execute(char* line) {
   else if (!strcmp(cmd, "time")) cmdTime(rest);
   else if (!strcmp(cmd, "i2c")) cmdI2c(rest);
   else if (!strcmp(cmd, "i2cr")) cmdI2cRead(rest);
-  else if (!strcmp(cmd, "hat")) cmdHat();
+  else if (!strcmp(cmd, "hat")) cmdHat(rest);
   else if (!strcmp(cmd, "ble")) cmdBle(rest);
   else if (!strcmp(cmd, "mouse")) cmdMouse(rest);
   else if (!strcmp(cmd, "hid")) cmdHid(rest);
