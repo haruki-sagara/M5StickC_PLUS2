@@ -3,7 +3,10 @@
 
 // ---- Firmware identity --------------------------------------------------
 #define FW_NAME    "StickBase"
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
+// Bluetooth name. Not just "StickBase": a PC that still has the BLE mouse of
+// 0.6.0 paired lists that one under the old name.
+#define BT_NAME    "StickBase Mic"
 
 // ---- M5StickC PLUS2 pin map (official docs, K016-P2) --------------------
 namespace pins {
@@ -14,7 +17,8 @@ constexpr int BTN_B     = 39;
 constexpr int BTN_PWR   = 35;  // "Button C", also the wake button
 constexpr int LED_IR    = 19;  // red LED and IR emitter share this pin
 constexpr int BUZZER    = 2;
-constexpr int HAT_SDA   = 0;   // HAT header (Mini JoyC library default)
+constexpr int HAT_SDA   = 0;   // HAT header (Mini JoyC library default); also the microphone clock
+constexpr int MIC_DATA  = 34;
 constexpr int HAT_SCL   = 26;
 constexpr int GROVE_SDA = 32;  // HY2.0-4P yellow
 constexpr int GROVE_SCL = 33;  // HY2.0-4P white

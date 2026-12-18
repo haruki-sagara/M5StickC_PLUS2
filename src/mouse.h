@@ -6,7 +6,8 @@
 // (Mode::Stick) or both added together (Mode::Mix) and the buttons into BLE
 // mouse reports. Runs only while a mouse app is open. Each input uses its own
 // settings (speed, up side, reversal), also when mixed.
-//   A            left button (hold to drag)
+//   A            left button (hold to drag); Mix: dictation (voice.h), and any
+//                button ends it again. The pointer rests meanwhile.
 //   B (tap)      right click
 //   B + stick    scroll (vertical wheel / horizontal pan); no right click
 //   B + turn     (Gyro, Mix) the same with the body's turn

@@ -34,6 +34,7 @@ float shape(int raw, int center) {
 }  // namespace
 
 Type detect() {
+  if (extbus::hatLocked()) return s_type;  // the microphone has the pins: still there, just not readable
   Type t = Type::None;
   if (extbus::probe(Bus::Hat, MINIJOYC_ADDR)) t = Type::MiniJoyC;
   else if (extbus::probe(Bus::Hat, HATJOY_ADDR)) t = Type::HatJoystick;
@@ -58,7 +59,7 @@ const char* typeName(Type t) {
 bool read(State& out) {
   out = State{};
   if (s_type == Type::None) return false;
-  if (!extbus::select(Bus::Hat)) return false;
+  if (extbus::hatLocked() || !extbus::select(Bus::Hat)) return false;
   bool ok = false;
   if (s_type == Type::MiniJoyC) {
     uint8_t p[2], b = 0;

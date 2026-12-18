@@ -1,6 +1,9 @@
 # PlatformIO build output and downloaded libraries
 .pio/
 .vscode/
+# Generated from sdkconfig.defaults
+sdkconfig.stickc_plus2
+sdkconfig.stickc_plus2.old
 
 # Factory flash dump: M5Stack's firmware plus this unit's own data (NVS etc.).
 # Not redistributable; dump your own with the command in FIRMWARE.md.

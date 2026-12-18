@@ -10,6 +10,10 @@ namespace extbus {
 
 bool select(Bus b);   // Internal is always available; Hat/Grove re-pin Ex_I2C
 Bus current();
+// While locked, the HAT pins belong to the microphone (its clock is G0): the
+// HAT bus cannot be selected, and is set up from scratch afterwards.
+void lockHat(bool on);
+bool hatLocked();
 // Fills found[] with up to maxFound addresses, returns the count.
 int scan(Bus b, uint8_t* found, int maxFound);
 bool probe(Bus b, uint8_t addr);

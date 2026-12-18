@@ -7,6 +7,7 @@
 #include "sys/diag.h"
 #include "sys/input.h"
 #include "sys/settings.h"
+#include "voice.h"
 
 namespace mouse {
 namespace {
@@ -98,6 +99,7 @@ uint8_t s_leftPulse = 0;       // quick A tap shorter than CHORD_MS
 bool s_chord = false;          // A+B chord active: everything muted until both released
 uint32_t s_chords = 0;
 bool s_testA = false, s_testB = false;
+bool s_voiceMute = false;      // Mix: the press that ended the dictation does nothing else
 
 // One fresh IMU sample -> turn of the body this sample, in degrees, as
 // pointer axes (x right, y down) before the reversal settings. Returns false
@@ -200,7 +202,7 @@ void setActive(bool on, Mode m) {
   s_scrollLatch = s_stickBtnWas = false;
   s_gest = Gest::Idle;
   s_stickCentered = s_pushBlock = false;
-  s_aDown = s_aPending = s_leftOn = s_chord = false;
+  s_aDown = s_aPending = s_leftOn = s_chord = s_voiceMute = false;
   if (on) {
     s_armed = false;
     s_src = Source::None;
@@ -211,6 +213,7 @@ void setActive(bool on, Mode m) {
     recenter();
     s_last = s_lastDetect = millis();
   } else {
+    voice::stop();
     // Never leave a button stuck down on the host.
     if (s_sentBtn) blehid::sendMouse(0, 0, 0);
     s_btn = s_sentBtn = 0;
@@ -305,6 +308,25 @@ void tick(uint32_t now) {
   const bool aPressed = aDown && !s_aDown;
   const bool bPressed = bDown && !s_bDown;
   if (aDown != s_aDown || bDown != s_bDown || stickBtn != s_stickBtnWas) s_gyroMuteUntil = now + GYRO_BTN_MUTE_MS;
+  // Mix, dictation: any button ends it. The pointer rests: the stick cannot be
+  // read and the body is held up to the mouth.
+  if (voice::busy() || s_voiceMute) {
+    if ((aPressed || bPressed) && !s_voiceMute) { voice::stop(); s_voiceMute = true; }
+    if (!aDown && !bDown) s_voiceMute = false;
+    s_aDown = aDown;
+    s_bDown = bDown;
+    s_bScrolled = true;  // letting go of B is no right click
+    s_aPending = s_leftOn = s_scroll = false;
+    s_rightPulse = s_leftPulse = 0;
+    s_gest = Gest::Idle;
+    s_stickCentered = false;
+    s_stickBtnWas = stickBtn;
+    s_pushBlock = true;
+    s_btn = 0;
+    clearMotion();
+    if (s_sentBtn && blehid::sendMouse(0, 0, 0)) s_sentBtn = 0;
+    return;
+  }
   // A+B chord = recenter. It needs a deliberate press, so holding B to scroll
   // never recenters by itself:
   //  - A pressed while B is down (B first, at any time; also both in the
@@ -337,7 +359,12 @@ void tick(uint32_t now) {
     clearMotion();
   } else {
     // A: left press after the chord window; a tap shorter than it is a click.
+    // Mix: A starts the dictation instead, at the same moments.
     if (aPressed) { s_aPending = true; s_aSince = now; }
+    if (s_mode == Mode::Mix && s_aPending && (!aDown || now - s_aSince >= CHORD_MS)) {
+      s_aPending = false;
+      voice::start();
+    }
     if (s_aPending && aDown && now - s_aSince >= CHORD_MS) { s_aPending = false; s_leftOn = true; }
     if (!aDown) {
       if (s_aPending) {
@@ -436,11 +463,10 @@ void tick(uint32_t now) {
     return;
   }
 
-  // One report per connection interval at most (never faster than the loop).
-  uint32_t minGap = blehid::connIntervalUs() / 1000;
-  if (minGap < timing::LOOP_PERIOD_MS) minGap = timing::LOOP_PERIOD_MS;
+  // Reports still waiting for the radio: keep adding the motion up meanwhile.
+  if (blehid::congested()) return;
   bool btnChanged = (btn != s_sentBtn);
-  if (!btnChanged && now - s_lastSend < minGap) return;
+  if (!btnChanged && now - s_lastSend < timing::LOOP_PERIOD_MS) return;
 
   // A button change goes out alone, so the host applies it before any motion
   // (a drag starts exactly where the button went down).

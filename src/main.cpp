@@ -13,6 +13,7 @@
 #include "sys/power.h"
 #include "sys/settings.h"
 #include "ui/ui.h"
+#include "voice.h"
 
 static void startWatchdog() {
 #if ESP_IDF_VERSION_MAJOR >= 5
@@ -37,7 +38,7 @@ void setup() {
 
   auto cfg = M5.config();
   cfg.serial_baudrate = 0;     // already started above
-  cfg.internal_mic = false;    // keep G0 free for the HAT bus
+  cfg.internal_mic = false;    // G0 is the HAT bus; hw/mic borrows it for dictation
   cfg.internal_spk = true;     // passive buzzer on G2
   cfg.internal_imu = true;
   cfg.internal_rtc = true;
@@ -66,7 +67,7 @@ void setup() {
   if (diag::safeMode()) app::toast("セーフモードで起動しました", 4000);
   // Bluetooth stays off in safe mode: a radio-stack fault must not keep the
   // device in a crash loop.
-  else if (settings::get().ble) blehid::begin(FW_NAME);
+  else if (settings::get().ble) blehid::begin(BT_NAME);
 
   startWatchdog();
   diag::logf("ready: imu=%d rtc=%d heap=%lu", M5.Imu.isEnabled(), M5.Rtc.isEnabled(),
@@ -90,7 +91,9 @@ void loop() {
   console::poll();     stage("console");
   power::tick(now);    stage("power");
   diag::tick(now);
-  blehid::tick(now);   stage("ble");
+  blehid::setLowLatency(mouse::active() || motion::fusing());
+  blehid::tick(now);   stage("bt");
+  voice::tick(now);    stage("voice");
   motion::tick(now);   stage("motion");
   mouse::tick(now);    stage("mouse");
   app::tick(now);      stage("app");

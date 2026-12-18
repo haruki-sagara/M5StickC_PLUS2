@@ -24,7 +24,7 @@ constexpr uint32_t WARN    = 0xFFC14D;
 constexpr uint32_t BAD     = 0xFF5A5A;
 }  // namespace color
 
-enum class Icon : uint8_t { Sensor, Battery, Hat, System, Settings, Power, Mouse, Bluetooth, Cube };
+enum class Icon : uint8_t { Sensor, Battery, Hat, System, Settings, Power, Mouse, Bluetooth, Cube, Mic };
 
 bool begin();             // allocates the canvas
 M5Canvas& c();            // the canvas everything draws into

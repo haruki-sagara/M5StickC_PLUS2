@@ -9,6 +9,8 @@
 #include "../motion.h"
 #include "../mouse.h"
 #include "../ui/ui.h"
+#include "../voice.h"
+#include "../hw/mic.h"
 #include "diag.h"
 #include "input.h"
 #include "power.h"
@@ -33,9 +35,10 @@ void cmdHelp() {
       "  i2c [int|hat|grove]  scan a bus (default: all)\n"
       "  hat                  detect joystick HAT and read once\n"
       "  i2cr <addr> <reg> <n> [s]  read n bytes from the HAT bus (hex; s = stop between)\n"
-      "  ble [on|off|forget|refresh]  Bluetooth status / switch / delete pairings / host re-reads GATT\n"
+      "  ble [on|off|forget]  Bluetooth status / switch / delete pairings\n"
       "  mouse [press a|b|ab|none]  engine status / test (button hold)\n"
-      "  hid <btn> <dx> <dy> [wheel] [pan]   send one raw mouse report (test)"
+      "  hid <btn> <dx> <dy> [wheel] [pan]   send one raw mouse report (test)\n"
+      "  voice [start|stop]   dictation status / start / end\n"
       "  key a|b|c|A|B|C      inject a button (upper case = long press)\n"
       "  screen               current screen name\n"
       "  shot                 dump the frame buffer (see tools/screenshot.py)\n"
@@ -173,23 +176,29 @@ void cmdBle(const char* arg) {
       bool on = !strcmp(arg, "on");
       settings::get().ble = on;
       settings::markDirty();
-      if (on) blehid::begin(FW_NAME);
+      if (on) blehid::begin(BT_NAME);
       else blehid::setEnabled(false);
     } else if (!strcmp(arg, "forget")) {
       blehid::forgetAll();
-    } else if (!strcmp(arg, "refresh")) {
-      blehid::refreshHost();
-      Serial.println("ble: service changed sent");
     } else {
-      Serial.println("usage: ble [on|off|forget|refresh]");
+      Serial.println("usage: ble [on|off|forget]");
       return;
     }
     app::invalidate();
   }
-  Serial.printf("ble %s  peer %s  interval %lu us  bonds %d  sent %lu  failed %lu\n",
+  Serial.printf("ble %s  peer %s  mic link %d  bonds %d  sent %lu  failed %lu\n",
                 blehid::stateName(blehid::state()), blehid::peerAddress()[0] ? blehid::peerAddress() : "-",
-                (unsigned long)blehid::connIntervalUs(), blehid::bondCount(),
+                blehid::micLink(), blehid::bondCount(),
                 (unsigned long)blehid::sentReports(), (unsigned long)blehid::failedReports());
+}
+
+void cmdVoice(const char* arg) {
+  if (arg && !strcmp(arg, "start")) voice::start();
+  else if (arg && !strcmp(arg, "stop")) voice::stop();
+  static const char* kState[] = {"idle", "opening", "listening", "closing"};
+  const char* n = voice::takeNotice();
+  Serial.printf("voice %s  audio %d  mic %d  level %u  dropped %lu  notice %s\n", kState[(int)voice::state()],
+                blehid::audioOpen(), mic::running(), mic::level(), (unsigned long)mic::dropped(), n ? n : "-");
 }
 
 void cmdMouse(const char* arg) {
@@ -252,6 +261,7 @@ void execute(char* line) {
   else if (!strcmp(cmd, "ble")) cmdBle(rest);
   else if (!strcmp(cmd, "mouse")) cmdMouse(rest);
   else if (!strcmp(cmd, "hid")) cmdHid(rest);
+  else if (!strcmp(cmd, "voice")) cmdVoice(rest);
   else if (!strcmp(cmd, "key")) {
     Key k = input::parse(rest);
     if (k == Key::None) Serial.println("usage: key a|b|c|A|B|C");

@@ -11,6 +11,7 @@
 #include "sys/power.h"
 #include "sys/settings.h"
 #include "ui/ui.h"
+#include "voice.h"
 
 using namespace ui;
 
@@ -31,7 +32,7 @@ void applyBle(bool toastResult) {
     if (toastResult) app::toast("セーフモード中は使えません");
     return;
   }
-  if (settings::get().ble) blehid::begin(FW_NAME);
+  if (settings::get().ble) blehid::begin(BT_NAME);
   else blehid::setEnabled(false);
 }
 
@@ -44,7 +45,7 @@ BleLabel bleLabel() {
   if (diag::safeMode()) return {"無効(セーフ)", color::SUB};
   switch (blehid::state()) {
     case blehid::State::Ready: return {"接続中", color::OK};
-    case blehid::State::Connected: return {"認証中", color::WARN};
+    case blehid::State::Connected: return {"接続中…", color::WARN};
     case blehid::State::Advertising: return {"接続待ち", color::ACCENT};
     default: return {"オフ", color::SUB};
   }
@@ -162,6 +163,10 @@ class MouseScreen : public Screen {
       app::toast("中心を合わせました");
       return true;
     }
+    if (const char* n = voice::takeNotice()) {
+      app::toast(n);
+      return true;
+    }
     // Redraw only when something visible changes (the dot moves by a pixel,
     // a button, the source or the link state). A full frame costs ~20 ms.
     constexpr int R = 40 - 8;
@@ -171,6 +176,7 @@ class MouseScreen : public Screen {
     sig |= (uint32_t)mouse::scrolling() << 19;
     sig |= (uint32_t)mouse::source() << 20;
     sig |= (uint32_t)blehid::state() << 24;
+    sig |= (uint32_t)voice::state() << 28;
     if (sig == sig_) return false;
     sig_ = sig;
     return true;
@@ -183,6 +189,10 @@ class MouseScreen : public Screen {
     // A / B are read directly by the pointer engine (press and hold matter).
     // Recenter is the A+B chord, handled by the engine (B-long is ignored:
     // it fired during long scrolls).
+    if ((k == Key::C || k == Key::CLong) && voice::busy()) {  // any button ends the dictation, and only that
+      voice::stop();
+      return;
+    }
     // C: this app's settings (the pointer stops while they are open).
     // C-long arrives after 0.6 s; the app exits once C has been held 2 s.
     if (k == Key::C) {
@@ -205,7 +215,10 @@ class MouseScreen : public Screen {
     g.drawFastHLine(cx - r + 4, cy, 2 * r - 8, color::LINE);
     g.drawFastVLine(cx, cy - r + 4, 2 * r - 8, color::LINE);
     uint8_t b = mouse::buttons();
-    if (mouse::source() != mouse::Source::None) {
+    const bool speak = voice::busy();
+    if (speak) {
+      icon(Icon::Mic, cx - 7, cy - 7, voice::state() == voice::State::Listening ? color::OK : color::WARN);
+    } else if (mouse::source() != mouse::Source::None) {
       g.fillCircle(cx + (int)(mouse::vx() * (r - 8)), cy + (int)(mouse::vy() * (r - 8)), 7,
                    b ? color::OK : scroll ? color::WARN : color::ACCENT);
     } else {
@@ -226,20 +239,24 @@ class MouseScreen : public Screen {
     else snprintf(v, sizeof(v), "%u / 5", (mode_ == mouse::Mode::Stick ? settings::get().stickSpeed : settings::get().mouseSpeed) + 1);
     kv(x, y, w, "感度", v);
     y += 16;
-    const char* st = mouse::selecting() ? "選択" : scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
-    kv(x, y, w, "操作", st, (b || scroll) ? color::OK : color::SUB);
+    const char* st = speak ? "音声入力" : mouse::selecting() ? "選択" : scroll ? "スクロール" : (b & 1) ? "左" : (b & 2) ? "右" : "-";
+    kv(x, y, w, "操作", st, (b || scroll || speak) ? color::OK : color::SUB);
     y += 18;
     fontSmall();
     g.setTextDatum(textdatum_t::middle_left);
     g.setTextColor(color::SUB);
-    if (none && mode_ == mouse::Mode::Stick) g.drawString("Mini JoyCを付けてください", x, y);
+    if (speak) {
+      const voice::State vs = voice::state();
+      g.drawString(vs == voice::State::Opening ? "準備しています" : vs == voice::State::Closing ? "終わっています" : "話してください", x, y);
+    } else if (none && mode_ == mouse::Mode::Stick) g.drawString("Mini JoyCを付けてください", x, y);
     else if (mode_ == mouse::Mode::Mix && joystick::type() != joystick::Type::None && blehid::ready())
       g.drawString("左右に倒すと選択", x, y);
     else if (mode_ == mouse::Mode::Stick && joystick::type() != joystick::Type::None && blehid::ready())
       g.drawString(mouse::scrollLatched() ? "押し込みで移動に戻る" : "押し込みでスクロール", x, y);
     else if (!blehid::ready() && blehid::state() != blehid::State::Off) g.drawString("PCからペアリング", x, y);
     else g.drawString("A+Bで中心合わせ", x, y);
-    hints("A", "左", "B", "右", "C", "設定");
+    if (speak) hints("A", "終了", "B", "終了", "C", "終了");
+    else hints("A", mode_ == mouse::Mode::Mix ? "音声" : "左", "B", "右", "C", "設定");
   }
 
  private:

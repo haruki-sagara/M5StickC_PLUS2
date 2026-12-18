@@ -8,6 +8,7 @@ namespace {
 // Ex_I2C pin state we last configured (Internal = not configured yet)
 Bus s_ex = Bus::Internal;
 bool s_exReady = false;
+bool s_hatLocked = false;
 
 m5::I2C_Class& busFor(Bus b) { return b == Bus::Internal ? M5.In_I2C : M5.Ex_I2C; }
 
@@ -46,6 +47,7 @@ void recoverBus(int sda, int scl) {
 
 bool select(Bus b) {
   if (b == Bus::Internal) return true;
+  if (b == Bus::Hat && s_hatLocked) return false;
   if (s_exReady && s_ex == b) return true;
   if (s_exReady) M5.Ex_I2C.release();
   int sda = b == Bus::Hat ? pins::HAT_SDA : pins::GROVE_SDA;
@@ -57,6 +59,17 @@ bool select(Bus b) {
 }
 
 Bus current() { return s_ex; }
+
+void lockHat(bool on) {
+  if (on == s_hatLocked) return;
+  if (on && s_exReady && s_ex == Bus::Hat) {
+    M5.Ex_I2C.release();
+    s_exReady = false;
+  }
+  s_hatLocked = on;
+}
+
+bool hatLocked() { return s_hatLocked; }
 
 int scan(Bus b, uint8_t* found, int maxFound) {
   if (!select(b)) return -1;
